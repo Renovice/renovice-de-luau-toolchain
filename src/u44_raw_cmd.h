@@ -393,7 +393,7 @@ static int cmd_decompile_mod_u44(int argc, char** argv) {
         const bool small_enough = source.size() < 400000;
         // a large module still gets the two targeted re-inline candidates (one ~30 s render each,
         // HudRedux 2026-11-13); RENOVICE_NO_BIG_REINLINE keeps the old skip
-        const bool big_reinline = !small_enough && source.size() < 1500000 && !std::getenv("RENOVICE_NO_BIG_REINLINE");
+        const bool big_reinline = !small_enough && source.size() < 4000000 && !std::getenv("RENOVICE_NO_BIG_REINLINE");
         const ScFoldScore cur = (small_enough || big_reinline) && write_file(cur_src, source)
             ? sc_fold_score(argv[2], cur_src, std::string(stem) + ".cur.lua_B") : ScFoldScore();
         if (cur.built && !cur.perfect() && !cur.bad.empty()) {
@@ -445,6 +445,7 @@ static int cmd_decompile_mod_u44(int argc, char** argv) {
                 }
             if (!small_enough) {
                 std::vector<std::pair<std::string, bool>> keep;
+                keep.push_back({chosen_env, true});
                 for (const auto& c : cands)
                     if (c.second && c.first.find("RENOVICE_INLINE_LOCAL_DECL") != std::string::npos) keep.push_back(c);
                 cands.swap(keep);
