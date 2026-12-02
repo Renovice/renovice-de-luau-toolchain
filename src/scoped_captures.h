@@ -333,6 +333,7 @@ inline int scope_captured_block_locals(std::string& body, const ir::IProto& ip) 
                 // up (compiler closure diverged). The name is the prototype and the ordinal of the
                 // first CAPTURE REF of r reaching this close among the prototype's CAPTUREs, which a
                 // re-decompile of the output reproduces (the snapshot naming of DEFECTS #52).
+                std::map<int, std::string> separate_decls;
                 for (const auto& entry : decl_line) {
                     const int r = entry.first;
                     int ordinal = 0, chosen_ordinal = -1;
@@ -352,7 +353,31 @@ inline int scope_captured_block_locals(std::string& body, const ir::IProto& ip) 
                         const std::vector<size_t> at = token_positions(text, from);
                         for (size_t q = at.size(); q-- > 0;) text.replace(at[q], from.size(), to);
                     }
-                    lines[(size_t)entry.second].text.insert((size_t)d + 2, "local ");
+                    // A REF capture may look immutable after register lifetimes
+                    // are split. Keep an actual assignment to preserve REF lowering.
+                    bool split = false;
+                    if (std::getenv("RENOVICE_SPLIT_REF_CAPTURE_DECL")) {
+                        const std::string& declaration = lines[(size_t)entry.second].text;
+                        const size_t rhs = (size_t)d + 2 + to.size() + 3;
+                        const size_t receiver_end = declaration.find_first_not_of("0123456789", rhs + 1);
+                        // Limit the split to the proved method-result form.
+                        // Literal/ref snapshots already close in the ordinary form.
+                        split = rhs + 1 < declaration.size()
+                            && (declaration[rhs] == 'v' || declaration[rhs] == 'u')
+                            && receiver_end != std::string::npos && receiver_end > rhs + 1
+                            && declaration[receiver_end] == ':' && declaration.back() == ')';
+                    }
+                    if (split)
+                        separate_decls.emplace(entry.second, to);
+                    else
+                        lines[(size_t)entry.second].text.insert((size_t)d + 2, "local ");
+                }
+                for (auto it = separate_decls.rbegin(); it != separate_decls.rend(); ++it) {
+                    Line declaration;
+                    declaration.text = pad + "  local " + it->second;
+                    declaration.indent = d + 2;
+                    lines.insert(lines.begin() + it->first, declaration);
+                    ++m;
                 }
                 lines[(size_t)m].text = pad + "end";
                 lines[(size_t)m].indent = d;

@@ -299,11 +299,38 @@ inline bool rewrite(ir::IProto& ip) {
             Matcher mt(ip, H); Match r;
             if (!mt.at(s, r)) continue;
             const int n = (int)r.params.size();
+            const bool guard_only = std::getenv("RENOVICE_INLINE_RETURN_GUARD") != nullptr;
+            if (guard_only) {
+                if (n != 0 || H.nups != 0 || s == 0 || r.end + 1 >= (int)ip.code.size())
+                    continue;
+                const auto& first = ip.code[(size_t)s - 1];
+                const auto& last = ip.code[(size_t)r.end];
+                const auto& ret = ip.code[(size_t)r.end + 1];
+                if (first.name != "JUMPIF" || first.target != r.end + 1
+                    || last.name != "JUMPIFNOT" || last.A != r.result
+                    || last.target != r.end + 2 || ret.name != "RETURN" || ret.B != 1)
+                    continue;
+            }
             bool bound = true;
             for (const auto& b : r.params) if (b.reg < 0 && b.truth < 0 && !b.has_k) bound = false;
             if (!bound || r.end - s < n + 4 || ip.maxstack + n + 1 > 250) continue;
-            // the region keeps its exact size in code WORDS (jump offsets outside it are word
-            // relative); instruction indices after it shift and are remapped
+            const bool compact = guard_only || std::getenv("RENOVICE_INLINE_CTOR_COMPACT") != nullptr;
+            if (compact) {
+                bool private_region = true;
+                for (int q = 0; q < (int)ip.code.size() && private_region; ++q) {
+                    if (q >= s && q < r.end) continue;
+                    const ir::IInsn& edge = ip.code[(size_t)q];
+                    if (guard_only && q < s && edge.name.rfind("FASTCALL", 0) == 0
+                        && edge.off + 4 + 4 * (size_t)edge.C >= ip.code[(size_t)s].off)
+                        private_region = false;
+                    const int target = edge.branch ? edge.target
+                        : (edge.name == "LOADB" && edge.C != 0 ? q + 1 + edge.C : -1);
+                    if (target > s && (target < r.end || (!edge.branch && q < s))) private_region = false;
+                }
+                if (!private_region) continue;
+            }
+            // The default keeps the region's size in code words when possible.
+            // In either form, instruction targets after it are remapped.
             int W = 0;
             for (int q = s; q < r.end; ++q) W += (ip.code[(size_t)q].wide || tc::is_de_width8(ip.code[(size_t)q].op)) ? 2 : 1;
             const bool grow = W < n + 8;            // short region: the call sequence is longer (targets are remapped by index)
@@ -315,7 +342,11 @@ inline bool rewrite(ir::IProto& ip) {
             for (int i = 0; i < n; ++i) {
                 const Binding& b = r.params[(size_t)i];
                 if (b.has_k) { ir::IInsn k = b.kload; k.A = (uint8_t)(F + 1 + i); seq.push_back(k); }
-                else if (b.reg >= 0) seq.push_back(synth("MOVE", 0x14, F + 1 + i, b.reg, 0));
+                else if (b.reg >= 0) {
+                    ir::IInsn arg = synth("MOVE", 0x14, F + 1 + i, b.reg, 0);
+                    if (std::getenv("RENOVICE_INLINE_CTOR")) arg.note = "__renovice_inline_argument";
+                    seq.push_back(arg);
+                }
                 else seq.push_back(synth("LOADB", 0x04, F + 1 + i, b.truth ? 1 : 0, 0));
             }
             seq.push_back(synth("CALL", 0x54, F, n + 1, 2));
@@ -325,18 +356,18 @@ inline bool rewrite(ir::IProto& ip) {
             // fill the rest of the region's words: dead JUMPs (default; the walker renders them as
             // nothing) or, opt-in RENOVICE_INLINE_MOVE_FILLER, scratch self-MOVEs (these print as
             // `vF = vF` statements and lost IceShieldSpecter, 2026-11-13)
-            const bool jump_filler = std::getenv("RENOVICE_INLINE_MOVE_FILLER") == nullptr;
-            const int filler = std::max(0, W - used_words + (jump_filler ? 0 : 1));
+            const bool jump_filler = !compact && std::getenv("RENOVICE_INLINE_MOVE_FILLER") == nullptr;
+            const int filler = compact ? 0 : std::max(0, W - used_words + (jump_filler ? 0 : 1));
             if (jump_filler) {
                 ir::IInsn j = synth("JUMP", 0x40, 0, 0, 0); j.branch = true;
                 j.Bx = (uint16_t)(int16_t)filler;            // skip the fillers: lands on r.end
+                if (std::getenv("RENOVICE_INLINE_CTOR")) j.note = "__renovice_inline_padding";
                 seq.push_back(j);
             }
             for (int k = 0; k < filler; ++k) {
                 if (jump_filler) { ir::IInsn f2 = synth("JUMP", 0x40, 0, 0, 0); f2.branch = true; f2.Bx = 0; seq.push_back(f2); }
                 else seq.push_back(synth("MOVE", 0x14, F, F, 0));
             }
-            ip.maxstack += n + 1;
             const int old_len = r.end - s, new_len = (int)seq.size(), delta = new_len - old_len;
             std::vector<ir::IInsn> code;
             for (int q = 0; q < s; ++q) code.push_back(ip.code[(size_t)q]);
@@ -354,6 +385,31 @@ inline bool rewrite(ir::IProto& ip) {
                 if (x.name != "JUMP") continue;
                 x.target = (k == new_len - filler - 1) ? s + new_len : s + k + 1;
             }
+            if (guard_only || (compact && std::getenv("RENOVICE_INLINE_REPACK_BRANCHES"))) {
+                // The CFG reader reserializes the IR using word offsets.
+                // Moving a target index also requires moving its byte displacement.
+                size_t offset = 0;
+                for (auto& in : code) {
+                    in.off = offset;
+                    offset += in.wide ? 8 : 4;
+                }
+                bool offsets_valid = true;
+                for (auto& in : code) {
+                    if (!in.branch) continue;
+                    if (in.target < 0 || in.target > (int)code.size()) {
+                        offsets_valid = false;
+                        break;
+                    }
+                    const size_t target = in.target == (int)code.size() ? offset : code[(size_t)in.target].off;
+                    const auto words = (static_cast<int64_t>(target) - static_cast<int64_t>(in.off) - 4) / 4;
+                    if (words < INT16_MIN || words > INT16_MAX) {
+                        offsets_valid = false;
+                        break;
+                    }
+                    in.Bx = static_cast<uint16_t>(static_cast<int16_t>(words));
+                }
+                if (!offsets_valid) continue;
+            }
             const int end_new = s + new_len;
             if (std::getenv("RENOVICE_INLINE_TRACE")) {
                 auto words = [](const std::vector<ir::IInsn>& c, int from, int to) {
@@ -363,6 +419,7 @@ inline bool rewrite(ir::IProto& ip) {
                     std::fprintf(stderr, "  old %d %s op=%d wide=%d tbl=%d%c", q, ip.code[(size_t)q].name.c_str(), ip.code[(size_t)q].op,
                                  ip.code[(size_t)q].wide ? 1 : 0, tc::is_de_width8(ip.code[(size_t)q].op) ? 1 : 0, 10);
             }
+            ip.maxstack += n + 1;
             ip.code.swap(code);
             r.end = end_new;
             if (std::getenv("RENOVICE_INLINE_TRACE"))
@@ -375,8 +432,35 @@ inline bool rewrite(ir::IProto& ip) {
     return changed;
 }
 
+// Read the root binding while closure placeholders still carry prototype
+// identity. Register canonicalization can rename the rendered declaration.
+inline std::map<int, int> rendered_root_bindings(const std::string& src) {
+    auto bindings = root_closure_reg();
+    if (!std::getenv("RENOVICE_INLINE_RENDERED_BINDING")) return bindings;
+    for (auto& kv : bindings) {
+        const std::string literal = " = function<" + std::to_string(kv.first);
+        int found = -1;
+        for (size_t pos = src.find(literal); pos != std::string::npos;
+             pos = src.find(literal, pos + literal.size())) {
+            const size_t after = pos + literal.size();
+            if (after >= src.size() || (src[after] != '>' && src[after] != '|')) continue;
+            const size_t newline = src.rfind('\n', pos);
+            if (newline == std::string::npos || src.compare(newline + 1, 2, "  ") != 0) continue;
+            size_t name = newline + 3;
+            if (src.compare(name, 6, "local ") == 0) name += 6;
+            if (name + 1 >= pos || src[name] != 'v') continue;
+            const size_t end_digits = src.find_first_not_of("0123456789", name + 1);
+            if (end_digits != pos || pos - name > 4) continue;
+            if (found >= 0) { found = -1; break; }
+            found = std::atoi(src.c_str() + name + 1);
+        }
+        if (found >= 0) kv.second = found;
+    }
+    return bindings;
+}
+
 // After the module text is assembled: the placeholder becomes the root local holding the closure.
-inline void resolve(std::string& src) {
+inline void resolve(std::string& src, const std::map<int, int>& bindings) {
     // Luau inlines a call only through a local initialised with the function and never written
     // again (Compiler getFunctionExpr: !written && init). The root reuses its registers, so the
     // callee's closure store becomes its own declaration: `local vR = function(`. prepare()
@@ -397,13 +481,13 @@ inline void resolve(std::string& src) {
     if (std::getenv("RENOVICE_INLINE_LOCAL_DECL"))
         for (int callee : used_callees()) {
             if (room-- <= 0) break;
-            const auto it = root_closure_reg().find(callee);
-            if (it == root_closure_reg().end()) continue;
+            const auto it = bindings.find(callee);
+            if (it == bindings.end()) continue;
             const std::string pat = "\n  v" + std::to_string(it->second) + " = function(";
             const size_t at = src.rfind(pat);
             if (at != std::string::npos) src.insert(at + 3, "local ");
         }
-    for (const auto& kv : root_closure_reg()) {
+    for (const auto& kv : bindings) {
         const std::string ph = "__renovice_proto_" + std::to_string(kv.first);
         const std::string nm = "v" + std::to_string(kv.second);
         for (size_t at = src.find(ph); at != std::string::npos; at = src.find(ph, at + nm.size())) {

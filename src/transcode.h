@@ -84,6 +84,15 @@ inline bool raw_hash_spelling(const std::string& name) {
     return de::raw_source_hashes && de::parse_hash_suffix(name, ignored);
 }
 
+inline constexpr char dynamic_global_prefix[] = "__renovice_dynamic_global__";
+
+inline bool dynamic_global_alias(const std::string& name) {
+    constexpr size_t length = sizeof(dynamic_global_prefix) - 1;
+    uint32_t hash;
+    return name.size() == length + 8 && name.compare(0, length, dynamic_global_prefix) == 0
+        && de::parse_hash_suffix(name, hash);
+}
+
 // ---- little-endian packers ----
 inline std::string pack_u32(uint32_t v) { char b[4]; std::memcpy(b, &v, 4); return std::string(b, 4); }
 inline std::string pack_i32(int32_t v)  { char b[4]; std::memcpy(b, &v, 4); return std::string(b, 4); }
@@ -357,7 +366,9 @@ inline std::vector<de::Const> transcode_consts(const luau::Module& m, const luau
                                                const std::set<std::string>& hashed_globals = {},
                                                const std::set<std::string>& hashed_fields = {},
                                                NameUseClasses* name_classes = nullptr) {
-    std::set<uint32_t> hash_set, str_set;
+    std::set<uint32_t> hash_set, str_set, dynamic_reads, other_name_uses;
+    const bool preserve_dynamic = de::raw_source_hashes
+        && std::any_of(hashed_globals.begin(), hashed_globals.end(), dynamic_global_alias);
     // A string constant can also be an import/method name in the same
     // prototype. Value operands must keep tag-3 strings, even when no field
     // write exists. Omitting these uses turned `type(x) == "table"` into a
@@ -386,6 +397,11 @@ inline std::vector<de::Const> transcode_consts(const luau::Module& m, const luau
                 && (hashed_globals.count(luau::sstr(m, p.consts[index].u))
                     || raw_hash_spelling(luau::sstr(m, p.consts[index].u)));
             (hash ? hash_set : str_set).insert(index);
+            if (hash && preserve_dynamic
+                && dynamic_global_alias(luau::sstr(m, p.consts[index].u))) {
+                if (nm == "GETGLOBAL") dynamic_reads.insert(index);
+                else other_name_uses.insert(index);
+            }
             if (!hash && name_classes) name_classes->string_globals.insert(index);
         }
         else if (nm == "GETTABLEKS" && ins.has_aux) {
@@ -400,6 +416,8 @@ inline std::vector<de::Const> transcode_consts(const luau::Module& m, const luau
         // Field writes are always tag-3 in the full corpus, including when a read of the same source
         // name is hashed. The dual-use remap therefore applies only to GETTABLEKS below.
         else if (nm == "SETTABLEKS" && ins.has_aux) str_set.insert(ins.aux & 0xFFFF);
+        if (preserve_dynamic && (nm == "NAMECALL" || nm == "GETTABLEKS") && ins.has_aux)
+            other_name_uses.insert(ins.aux & 0xffffu);
     }
     for (const luau::Const& c : p.consts) {
         if (c.tag == luau::C_TABLE) {
@@ -415,6 +433,7 @@ inline std::vector<de::Const> transcode_consts(const luau::Module& m, const luau
         uint32_t v = c.u; int cnt = (v >> 30) & 3; uint32_t ids[3] = { (v >> 20) & 0x3ff, (v >> 10) & 0x3ff, v & 0x3ff };
         const std::array<bool, 3> hashed = import_component_hashed(m, p, v);
         for (int k = 0; k < cnt; ++k) {
+            if (preserve_dynamic) other_name_uses.insert(ids[k]);
             if (!hashed[k]) str_set.insert(ids[k]);
             else hash_set.insert(ids[k]);
         }
@@ -493,6 +512,21 @@ inline std::vector<de::Const> transcode_consts(const luau::Module& m, const luau
         if (hash_remap.at(du.first) != out.size())
             throw std::runtime_error("internal hash-remap index drift");
         out.push_back(std::move(h));
+    }
+    // Reuse the native name slot for a compiler-only spelling which exists
+    // solely to preserve a mutable read of an otherwise imported name.
+    for (uint32_t slot : dynamic_reads) {
+        if (str_set.count(slot) || other_name_uses.count(slot))
+            throw std::runtime_error("dynamic global alias used outside its read");
+        const auto plain = std::find_if(out.begin(), out.end(), [&](const de::Const& candidate) {
+            if (&candidate == &out[slot] || candidate.tag != 1 || candidate.raw != out[slot].raw)
+                return false;
+            const size_t index = &candidate - out.data();
+            return !dynamic_reads.count(static_cast<uint32_t>(index));
+        });
+        if (plain == out.end()) continue;
+        hash_remap[slot] = static_cast<uint32_t>(plain - out.begin());
+        out[slot] = de::Const{};
     }
     return out;
 }

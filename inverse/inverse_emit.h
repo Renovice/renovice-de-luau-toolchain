@@ -20,6 +20,8 @@ struct EmitCtx {
     int exit = -1;     // JUMP landing here = break
     int cont = -1;     // JUMP landing here = continue
     int latch = -1;    // the loop's own back-edge instruction: emits nothing
+    int escape = -1;   // break that skips the normal exhaustion assignment
+    std::string escape_selector;
 };
 
 class Walker {
@@ -48,6 +50,7 @@ private:
     const int n;
     std::vector<int> node_at;
     std::set<int> silent;      // else-skipping JUMPs: part of the if, not statements
+    const bool allow_next_jump = !std::getenv("RENOVICE_INVERSE_NO_NEXT_JUMP");
     bool ok = true;
     lv::Analysis LA;
     bool la_ready = false;
@@ -82,6 +85,15 @@ private:
         }
         return e == t && t >= 0;
     }
+    bool continues(int target, const EmitCtx& ctx) const {
+        return lands(target, ctx.cont) ||
+            (target == ctx.latch && target >= 0 && target < n && I(target).name == "JUMPBACK"
+             && I(target).target == ctx.cont);
+    }
+    bool leaves_loop(int target, const EmitCtx& ctx) const {
+        return (target == ctx.escape && ctx.escape >= 0)
+            || lands(target, ctx.exit) || continues(target, ctx);
+    }
     std::string ind(int d) const { return std::string((size_t)d * 2, ' '); }
 
     // statements covering exactly [pc, end)
@@ -109,13 +121,33 @@ private:
 
     // `if cond then break/continue end` / plain jump statements
     bool jump_stmt(int target, const EmitCtx& ctx, int depth, int pc, const std::string& cond) {
+        if (target == ctx.escape && ctx.escape >= 0) {
+            std::string statements = ctx.escape_selector + " = 1; break";
+            if (!cond.empty()) statements = "if " + cond + " then " + statements + " end";
+            E.out += ind(depth) + statements + "\n";
+            return true;
+        }
         const char* word = nullptr;
         if (lands(target, ctx.exit)) word = "break";
-        else if (lands(target, ctx.cont)) word = "continue";
+        else if (continues(target, ctx)) word = "continue";
         if (!word) return fail("STRAY_JUMP", pc);
         if (cond.empty()) E.out += ind(depth) + word + "\n";
         else E.out += ind(depth) + "if " + cond + " then " + word + " end\n";
         return true;
+    }
+
+    int after_loop(int first, int latch, int end, const EmitCtx& parent, int depth) {
+        const int next = latch + 1;
+        if (!std::getenv("RENOVICE_INVERSE_LOOP_EXIT_RELAY") || next >= end
+            || node_at[(size_t)next] >= 0 || I(next).name != "JUMP") return next;
+        const int target = I(next).target;
+        if (!leaves_loop(target, parent)) return next;
+        // Branch threading can bypass the relay in stock. The rendered inner
+        // break reaches its lexical successor, which still owes the outer transfer.
+        const bool threaded = std::any_of(ip.code.begin() + first, ip.code.begin() + latch,
+            [&](const ir::IInsn& in) { return in.branch && in.target == target; });
+        if (!threaded) return next;
+        return jump_stmt(target, parent, depth, next, "") ? next + 1 : -1;
     }
 
     int stmt(int b, int end, const EmitCtx& ctx, int depth, bool no_loop, int fol) {
@@ -140,7 +172,7 @@ private:
                     E.out += ind(depth) + "while true do\n";
                     if (!seq(first, j + 1, in, depth + 1, first, first)) return -1;
                     E.out += ind(depth) + "end\n";
-                    return j + 1;
+                    return after_loop(first, j, end, ctx, depth);
                 }
                 // repeat ... until: the latch's taken branch returns to the head
                 const st::Node& ln = g.n[(size_t)L];
@@ -149,7 +181,7 @@ private:
                 E.out += ind(depth) + "repeat\n";
                 if (!seq(first, j + 1, in, depth + 1, first, first)) return -1;
                 E.out += ind(depth) + "until " + E.cond_of(L, true) + "\n";
-                return j + 1;
+                return after_loop(first, j, end, ctx, depth);
             }
         }
         const int last = nd.last;
@@ -180,8 +212,22 @@ private:
             const auto mv = E.for_move_candidates.find(b);
             if (mv != E.for_move_candidates.end()) E.suppress_insns.insert(mv->second.begin(), mv->second.end());
             E.emit_block(b, depth);
-            E.out += ind(depth) + hdr + "\n";
             EmitCtx in; in.exit = latch + 1; in.cont = latch; in.latch = latch;
+            // The early exit of an inlined search can skip the default LOADB.
+            // Keep both assignments at their original points and guard exhaustion
+            // with a dispatch-only local, as in the main loop-escape renderer.
+            if (std::getenv("RENOVICE_INVERSE_EXHAUSTION_BOOL") && latch + 2 < end
+                && I(latch + 1).name == "LOADB" && I(latch + 1).C == 0
+                && node_at[(size_t)(latch + 1)] >= 0 && node_at[(size_t)(latch + 2)] >= 0) {
+                for (int q = last + 1; q < latch; ++q) {
+                    if (I(q).name != "JUMP" || I(q).target != latch + 2) continue;
+                    in.escape = latch + 2;
+                    in.escape_selector = "__renovice_state_" + std::to_string(last);
+                    E.out += ind(depth) + "local " + in.escape_selector + " = 0\n";
+                    break;
+                }
+            }
+            E.out += ind(depth) + hdr + "\n";
             if (term.name == "FORNPREP") {
                 if (!seq(last + 1, latch + 1, in, depth + 1, -1, latch)) return -1;
             } else {
@@ -191,7 +237,13 @@ private:
                 if (ln.first != latch || ln.last != latch) return fail("FORG_LATCH_BLOCK", latch), -1;
             }
             E.out += ind(depth) + "end\n";
-            return latch + 1;
+            if (in.escape >= 0) {
+                E.out += ind(depth) + "if " + in.escape_selector + " == 0 then\n";
+                if (!seq(in.exit, in.escape, ctx, depth + 1, -1)) return -1;
+                E.out += ind(depth) + "end\n";
+                return in.escape;
+            }
+            return after_loop(last + 1, latch, end, ctx, depth);
         }
         if (term.name == "FORNLOOP" || term.name == "FORGLOOP") {
             if (last != ctx.latch) return fail("STRAY_LOOP_OP", last), -1;
@@ -202,12 +254,43 @@ private:
         const size_t blk_mark = E.out.size();
         E.emit_block(b, depth);
         if (nd.is_return || term.name == "RETURN") return last + 1;
+        if (std::getenv("RENOVICE_INVERSE_DEAD_TAIL_FALLTHROUGH") && nd.is_branch
+            && nd.succ_true >= 0 && nd.succ_true == nd.succ_false
+            && g.n[(size_t)nd.succ_true].first == last + 1) {
+            // The block emitter already retains this evaluation when both
+            // successors meet. Do not emit a second copy in if_rest.
+            const std::string test = ind(depth) + "if " + E.cond_of(b, true) + " then end\n";
+            if (E.out.size() - blk_mark >= test.size()
+                && E.out.compare(E.out.size() - test.size(), test.size(), test) == 0)
+                return last + 1;
+        }
         if (nd.is_branch && !uncond(term)) {
             const int r = cond_value_stmt(b, end, depth, blk_mark);
             if (r >= 0) return r;
         }
         if (uncond(term)) {
-            if (last == ctx.latch || silent.count(last)) return last + 1;
+            // A jump to the next instruction has the same successor as fallthrough.
+            if (last == ctx.latch || silent.count(last)
+                || (allow_next_jump && term.name == "JUMP" && term.target == last + 1))
+                return last + 1;
+            // A break can jump over an unreachable for latch. Emitting it as
+            // fallthrough would make the compiler's new latch reachable.
+            if (leaves_loop(term.target, ctx))
+                return jump_stmt(term.target, ctx, depth, last, "") ? last + 1 : -1;
+            // A branch arm can end in a compiler-threaded jump to its
+            // inherited continuation followed by unreachable return/break relays.
+            if (std::getenv("RENOVICE_INVERSE_DEAD_TAIL_FALLTHROUGH") && term.name == "JUMP"
+                && term.target >= end && fol >= 0 && lands(term.target, fol)) {
+                bool reachable_suffix = false;
+                for (const st::Node& node : g.n)
+                    if (node.reach && node.first < end && node.last > last) reachable_suffix = true;
+                if (!reachable_suffix) return end;
+            }
+            // The final jump of a rendered region may skip a forwarding
+            // instruction at its lexical successor.
+            if (std::getenv("RENOVICE_INVERSE_TAIL_FALLTHROUGH") && term.name == "JUMP"
+                && last + 1 == end && term.target >= end && lands(term.target, fol))
+                return end;
             // a jump over unreachable code only (the inline rewrite's padding) is a fall-through
             if (term.target > last + 1 && term.target <= end) {
                 bool dead = true;
@@ -224,15 +307,107 @@ private:
         if (last == ctx.latch) return fail("COND_LATCH", last), -1;
         const int tpc = g.n[(size_t)nd.succ_true].first, fpc = g.n[(size_t)nd.succ_false].first;
         const int S = last + 1;
+        // A re-inlined call can be the second arm of a short-circuit return.
+        // Its result assignment is private to the final test.
+        if (std::getenv("RENOVICE_INLINE_RETURN_GUARD") && term.name == "JUMPIF"
+            && S + 5 <= end && tpc == S + 4 && fpc == S) {
+            const auto& callee = I(S);
+            const auto& call = I(S + 1);
+            const auto& copy = I(S + 2);
+            const auto& test = I(S + 3);
+            const auto& ret = I(S + 4);
+            const int right = node_at[(size_t)S], returning = node_at[(size_t)S + 4];
+            if (callee.name == "GETGLOBAL" && callee.note.rfind("__renovice_proto_", 0) == 0
+                && call.name == "CALL" && call.A == callee.A && call.B == 1 && call.C == 2
+                && copy.name == "MOVE" && copy.B == call.A
+                && test.name == "JUMPIFNOT" && test.A == copy.A && test.target == S + 5
+                && ret.name == "RETURN" && ret.B == 1
+                && right >= 0 && g.n[(size_t)right].last == S + 3
+                && g.n[(size_t)right].preds == std::vector<int>{b}
+                && returning >= 0 && g.n[(size_t)returning].preds.size() == 2
+                && !live_at(S + 5, copy.A) && !live_at(S + 5, call.A)) {
+                E.out += ind(depth) + "if " + E.cond_of(b, false) + " or " + callee.note
+                    + "() then return end\n";
+                return S + 5;
+            }
+        }
+        // A shared bare return inside a loop can be expressed at the
+        // earlier guard. The separate fallthrough still uses the real latch.
+        if (std::getenv("RENOVICE_INVERSE_SHARED_RETURN_GUARD") && ctx.latch >= 0
+            && fpc == S && tpc > S && tpc < ctx.latch && tpc < end) {
+            const st::Node& target = g.n[(size_t)nd.succ_true];
+            const auto& ret = I(tpc);
+            if (target.first == target.last && target.preds.size() > 1
+                && ret.name == "RETURN" && ret.B == 1) {
+                E.out += ind(depth) + "if " + E.cond_of(b, false) + " then return end\n";
+                return S;
+            }
+        }
+        // A conditional can skip a private relay to the second arm. Parse
+        // the first real arm first to preserve the compiler's prototype order.
+        if (std::getenv("RENOVICE_INVERSE_RELAY_IF") && S < end && I(S).name == "JUMP") {
+            const int second = I(S).target;
+            const int relay = node_at[(size_t)S];
+            const bool taken = tpc == S + 1 && (fpc == S || fpc == second);
+            const bool fallen = fpc == S + 1 && (tpc == S || tpc == second);
+            if (second > S + 1 && second < end && (taken || fallen)
+                && (relay < 0 || (g.n[(size_t)relay].last == S
+                    && std::all_of(g.n[(size_t)relay].preds.begin(), g.n[(size_t)relay].preds.end(),
+                                   [&](int pred) { return pred == b; })))) {
+                const size_t mark = E.out.size();
+                const std::set<int> saved = silent;
+                const int next = if_rest(S + 1, second, E.cond_of(b, !taken),
+                                         end, ctx, depth, fol, E.cond_of(b, taken));
+                if (next >= 0) return next;
+                E.out.resize(mark);
+                silent = saved;
+            }
+        }
         int T; bool then_is_taken;
         if (fpc == S) { T = tpc; then_is_taken = false; }
         else if (tpc == S) { T = fpc; then_is_taken = true; }
         else return fail("NO_FALLTHROUGH", last), -1;
         // the skip target T: break / continue guard, or the end of the then-block
-        if (lands(T, ctx.exit) || lands(T, ctx.cont))
+        if (leaves_loop(T, ctx))
             return jump_stmt(T, ctx, depth, last, E.cond_of(b, then_is_taken)) ? S : -1;
         const size_t mark = E.out.size();
         const std::set<int> silent_mark = silent;
+        // A short-circuit operand can compute an if-expression before
+        // its final comparison. Use the existing expression parser to
+        // recover that private operand while preserving evaluation order.
+        if (std::getenv("RENOVICE_INVERSE_GUARD_PRELUDE") && S + 3 < T && T < end && T - S <= 24) {
+            const int tail = T - 1;
+            const ir::IInsn& test = I(tail);
+            const int skip = test.target;
+            if (test.branch && !uncond(test) && skip > T && skip <= end) {
+                bool diamond = false, private_operand = true;
+                std::set<int> written;
+                for (int q = S; q < tail && private_operand; ++q) {
+                    if (I(q).name == "JUMP" && I(q).target == tail) diamond = true;
+                    const int node = node_at[(size_t)q];
+                    if (node >= 0) for (int pred : g.n[(size_t)node].preds) {
+                        const int entry = g.n[(size_t)pred].first;
+                        if ((entry < S || entry >= T) && !(pred == b && q == S)) private_operand = false;
+                    }
+                    std::set<int> uses, defs;
+                    if (!lv::register_effects(ip, I(q), uses, defs)) private_operand = false;
+                    written.insert(defs.begin(), defs.end());
+                }
+                for (int reg : written)
+                    if (live_at(T, reg) || live_at(skip, reg)) private_operand = false;
+                if (diamond && private_operand && !written.empty()) {
+                    ex::CtorParser parser(ip);
+                    if (const auto operand = parser.parse_guard(S, tail, *written.begin() - 1)) {
+                        const std::string cond = "(" + E.cond_of(b, then_is_taken) + " or "
+                            + ex::render(operand) + ")";
+                        const int next = if_rest(T, skip, cond, end, ctx, depth, fol);
+                        if (next >= 0) return next;
+                        E.out.resize(mark);
+                        silent = silent_mark;
+                    }
+                }
+            }
+        }
         const int r = if_rest(S, T, E.cond_of(b, !then_is_taken), end, ctx, depth, fol, E.cond_of(b, then_is_taken));
         if (r >= 0) return r;
         // SAME-REGISTER THREADING: a JUMPIF/JUMPIFNOT r landing on a later test of r has a known
@@ -362,9 +537,34 @@ private:
             std::fprintf(stderr, "CV_BAIL pidx=%d code=%d at=%d\n", E.pidx, code, g.n[(size_t)b].last);
         return -1;
     }
+    ex::EP comparison_value(int first, int test, int join, int result) {
+        std::set<int> written;
+        for (int q = first; q < test; ++q) {
+            std::set<int> uses, defs;
+            if (!lv::register_effects(ip, I(q), uses, defs)) return nullptr;
+            written.insert(defs.begin(), defs.end());
+        }
+        for (int reg : written)
+            if (reg == result || live_at(join, reg)) return nullptr;
+        ex::CtorParser parser(ip);
+        return parser.parse_guard(first, test, written.empty() ? (int)ip.maxstack : *written.begin() - 1);
+    }
+
+    static std::string render_test(const ex::EP& value, bool negate) {
+        if (!negate) return ex::render(value);
+        if (value->k == ex::EK::Un && value->text == "not") return ex::render(value->a);
+        if (value->k == ex::EK::Bin && (value->text == "==" || value->text == "~=")) {
+            auto flipped = std::make_shared<ex::Expr>(*value);
+            flipped->text = value->text == "==" ? "~=" : "==";
+            return ex::render(flipped);
+        }
+        return "not (" + ex::render(value) + ")";
+    }
+
     int cond_value_stmt(int b, int end, int depth, size_t blk_mark) {
         if (std::getenv("RENOVICE_INVERSE_NO_CV")) return cvbail(1, b);
         std::vector<int> nodes{b};
+        bool comparison_tail = false;
         int pc = g.n[(size_t)b].last + 1;
         while ((int)nodes.size() < 24) {
             if (pc >= end) return cvbail(2, b);
@@ -374,16 +574,24 @@ private:
             const st::Node& c = g.n[(size_t)nb];
             if (!c.is_branch) break;
             const ir::IInsn& t = I(c.last);
+            if (std::getenv("RENOVICE_INVERSE_COMPARE_TAIL") && c.last + 3 <= end
+                && t.target == c.last + 2 && t.name != "JUMPIF" && t.name != "JUMPIFNOT"
+                && I(c.last + 1).name == "LOADB" && I(c.last + 1).C == 1
+                && I(c.last + 2).name == "LOADB" && I(c.last + 2).C == 0
+                && I(c.last + 1).A == I(c.last + 2).A && I(c.last + 1).B != I(c.last + 2).B) {
+                comparison_tail = true;
+                break;
+            }
             if (uncond(t) || t.name.rfind("FOR", 0) == 0 || t.name == "LOADB" || t.target <= c.last) return cvbail(4, b);
             if (c.succ_true < 0 || c.succ_false < 0 || g.n[(size_t)c.succ_false].first != c.last + 1) return cvbail(5, b);
             pc = c.last + 1;
         }
         const int k = (int)nodes.size();
         const st::Node& fin = g.n[(size_t)nodes.back()];
-        if (k < 2 || fin.is_branch || fin.is_return) return cvbail(6, b);
-        const ir::IInsn& ft = I(fin.last);
+        if (k < 2 || (!comparison_tail && fin.is_branch) || fin.is_return) return cvbail(6, b);
+        const ir::IInsn& ft = I(fin.last + (comparison_tail ? 2 : 0));
         if (ft.branch || uncond(ft) || ft.name == "RETURN" || ft.name.rfind("FOR", 0) == 0) return cvbail(7, b);
-        const int M = fin.last + 1;
+        const int M = fin.last + (comparison_tail ? 3 : 1);
         if (M > end) return cvbail(8, b);
         std::set<int> fu, fd;
         if (!lv::register_effects(ip, ft, fu, fd) || fd.size() != 1) return cvbail(9, b);
@@ -401,7 +609,17 @@ private:
         }
         // the final term: its block must render as exactly `lhs = rhs`
         std::string lhs, frhs; bool loc_f = false;
-        {
+        if (comparison_tail) {
+            for (int q = fin.last + 1; q < M; ++q) {
+                const int arm = node_at[(size_t)q];
+                if (arm >= 0) for (int pred : g.n[(size_t)arm].preds)
+                    if (pred != nodes.back()) return cvbail(11, b);
+            }
+            const auto term = comparison_value(fin.first, fin.last, M, R);
+            if (!term) return cvbail(11, b);
+            lhs = "v" + std::to_string(R);
+            frhs = render_test(term, I(fin.last + 1).B == 0);
+        } else {
             const size_t mk = E.out.size();
             E.emit_block(nodes.back(), depth);
             const std::string txt = E.out.substr(mk);
@@ -425,6 +643,31 @@ private:
             std::string l2, r2; bool lc = false;
             if (e > 0 && parse_assign(blk.substr(s0, e - s0), l2, r2, lc) && l2 == lhs) {
                 leaf0 = r2; loc0 = lc; line0 = blk_mark + s0;
+            }
+        }
+        ex::EP head_compare;
+        if (comparison_tail && !t0_tests_R && tgt[0] == M && leaf0.empty()) {
+            const st::Node& head = g.n[(size_t)b];
+            for (int q = head.first; q < head.last; ++q) {
+                if (I(q).name != "LOADB" || I(q).A != R || I(q).C != 0) continue;
+                head_compare = comparison_value(q + 1, head.last, M, R);
+                if (head_compare) {
+                    // Find the emitted initializer so the bound expression can
+                    // replace it and the comparison setup as a single value.
+                    const std::string literal = I(q).B == 0 ? "false" : "true";
+                    for (size_t line = blk_mark; line < E.out.size();) {
+                        const size_t next = E.out.find('\n', line);
+                        std::string name, value; bool local = false;
+                        if (parse_assign(E.out.substr(line, next - line), name, value, local)
+                            && name == lhs && value == literal) {
+                            leaf0 = value; loc0 = local; line0 = line;
+                            break;
+                        }
+                        if (next == std::string::npos) break;
+                        line = next + 1;
+                    }
+                }
+                break;
             }
         }
         const bool t0_cmp = !t0_tests_R && t0.name != "JUMPIF" && t0.name != "JUMPIFNOT"
@@ -491,7 +734,8 @@ private:
                     const ir::IInsn& tt = I(g.n[(size_t)nb].last);
                     if (cmpB[(size_t)i] >= 0) {
                         if (cmpB[(size_t)i] != ot) return false;
-                        o = wrap(E.cond_of(nb, ot ? false : true));
+                        o = wrap(i == 0 && head_compare ? render_test(head_compare, ot != 0)
+                                                       : E.cond_of(nb, ot ? false : true));
                         ok2 = o.size() > 2;
                     } else if (tt.name == (ot ? "JUMPIF" : "JUMPIFNOT") && tt.A == R) {
                         if (i == 0) o = wrap(leaf0);
@@ -661,7 +905,7 @@ private:
                 undo(); return -1;
             }
         }
-        if (lands(T, ctx.exit) || lands(T, ctx.cont)) {
+        if (leaves_loop(T, ctx)) {
             // `if c then break end`: c is the condition for reaching T
             std::string c;
             if (!dec(0, k, T, S, c)) { undo(); return -1; }
@@ -695,14 +939,28 @@ private:
             const bool skip = j.name == "JUMP" || (j.name == "LOADB" && j.C != 0);
             if (skip && Ee > end && at_end(Ee)) Ee = end;
             if (skip && Ee > T && Ee <= end && T - 1 != ctx.latch
-                && !lands(j.target, ctx.exit) && !lands(j.target, ctx.cont)) {
+                && !leaves_loop(j.target, ctx)) {
+                // A failed guard inside the first arm must enter the second
+                // arm. The surrounding statement can retry as a condition chain.
+                if (std::getenv("RENOVICE_INVERSE_RESPECT_ELSE_ENTRY") && j.name == "JUMP") {
+                    for (int q = S; q < T - 1; ++q) {
+                        const ir::IInsn& test = I(q);
+                        if (test.branch && !uncond(test) && test.target == T)
+                            return fail("ELSE_ENTRY", q), -1;
+                    }
+                }
                 // COMPARISON VALUE (`x = a < b`): both arms are one LOADB into the same register.
                 // Print the boolean assignment; the if/else spelling compiles to another jump shape.
                 if (j.name == "LOADB" && S == T - 1 && Ee == T + 1 && I(T).name == "LOADB" && I(T).A == j.A
                     && I(T).C == 0 && j.B != I(T).B && !std::getenv("RENOVICE_INVERSE_NO_CMP_VALUE")) {
                     const std::string& c = I(T).B ? cond_T : cond_S;    // condition reaching the true arm
                     if (!c.empty()) {
-                        E.out += ind(depth) + "v" + std::to_string(j.A) + " = " + c + "\n";
+                        const bool materialized = std::getenv("RENOVICE_INVERSE_KEEP_COMPARISON_VALUES")
+                            && std::getenv("RENOVICE_INVERSE_STACK_LOCALS") && Ee < n
+                            && (I(Ee).name == "JUMPIF" || I(Ee).name == "JUMPIFNOT")
+                            && I(Ee).A == j.A;
+                        E.out += ind(depth) + "v" + std::to_string(j.A) + " = " + c
+                            + (materialized ? " --@cmp-value\n" : "\n");
                         return Ee;
                     }
                 }
@@ -729,7 +987,7 @@ private:
         // after B. Retry with the else ending at each such landing point, nearest first.
         const ir::IInsn& tail = I(T - 1);
         const bool terminates = tail.name == "RETURN"
-            || (uncond(tail) && (lands(tail.target, ctx.exit) || lands(tail.target, ctx.cont)));
+            || (uncond(tail) && leaves_loop(tail.target, ctx));
         if (!terminates) return -1;
         std::set<int> ends;
         for (int q = S; q < T; ++q) {

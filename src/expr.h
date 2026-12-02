@@ -742,7 +742,7 @@ public:
         out.end = end;
         out.branchy = st.branchy;
         out.mixed = sum.mixed;
-        out.eligible = sum.setlists > 0 && (st.branchy || sum.mixed || sum.setlists >= 2);
+        out.eligible = sum.setlists > 0 && (st.branchy || st.inlined_call || sum.mixed || sum.setlists >= 2);
         if (!out.eligible) return finish(out, false);
         for (int r : st.written)
             if (r != floor_reg && register_live_after(ip, end, r)) { bad(F_LIVE_AFTER, end); return finish(out, false); }
@@ -760,8 +760,27 @@ public:
         F_ORDER, F_CHAIN, F_INCOMPLETE, F_CALL, F_NAMECALL, F_IMPORT_CHAIN
     };
 
+    EP parse_guard(int first, int tail, int floor) {
+        floor_reg = floor;
+        int pc = first;
+        while (pc < tail) {
+            pc = step(pc, tail);
+            if (pc < 0 || st.fail) return nullptr;
+        }
+        if (pc != tail) return nullptr;
+        const ir::IInsn& branch = ip.code[(size_t)tail];
+        EP condition = branch.name == "JUMPIF" || branch.name == "JUMPIFNOT"
+            ? test_cond(branch, tail) : compare(branch, tail, false, true);
+        int last = -1;
+        if (!condition || st.fail || pending_born_after(first - 1)
+            || !order_ok(condition, last) || !chains_ok(condition, nullptr)) return nullptr;
+        return condition;
+    }
+
 private:
     const ir::IProto& ip;
+    const bool patched_table_compiler = std::getenv("RENOVICE_CTOR_COMPILER_RULES")
+        && !std::getenv("RENOVICE_LUAU_UPSTREAM");
     int floor_reg = -1;
     bool floor_captured = false;
     struct Slot { EP e; bool consumed = false, multret = false, self = false; int born = -1; };
@@ -784,6 +803,7 @@ private:
         std::set<int> written;
         size_t store_floor = 0;
         bool branchy = false;
+        bool inlined_call = false;
         int fail = 0, fail_pc = -1;
     };
     struct Summary { int setlists = 0; bool mixed = false; };
@@ -958,7 +978,7 @@ private:
     // Comparison as an expression. `value`: the jump is taken when the comparison holds (compare
     // value, compileCompareJump not_=false); otherwise the jump is taken when the CONDITION is false
     // (if-expression, compileConditionValue onlyTruth=false), so the printed condition is the inverse.
-    EP compare(const ir::IInsn& in, int pc, bool value) {
+    EP compare(const ir::IInsn& in, int pc, bool value, bool compound = false) {
         const uint8_t op = in.op;
         const bool kform = op == 0x3a || op == 0x34 || op == 0x20 || op == 0x41;
         if (kform) {
@@ -997,7 +1017,7 @@ private:
         if ((rel == "==" || rel == "~=") && (a->k == EK::Const || b->k == EK::Const) && !const_eq) {
             bad(F_CONST_OPERAND, pc); return nullptr;              // the compiler would use JUMPXEQK*
         }
-        const int pa = pc_of(a), pb = pc_of(b);
+        const int pa = compound ? max_pc(a) : pc_of(a), pb = compound ? max_pc(b) : pc_of(b);
         auto e = node(EK::Bin);
         if (pa >= 0 && pb >= 0 && pb < pa) {
             // Operands are evaluated left to right; `b > a` compiles to the VM's `a < b` with b
@@ -1183,8 +1203,14 @@ private:
         }
         // if-expression
         if (then_jump) {
-            if (j.target <= e) {
-                const int end = j.target;
+            // A nested then arm can jump directly to the enclosing join,
+            // while its else arm falls through to the enclosing jump.
+            const bool shared_join = std::getenv("RENOVICE_CTOR_NESTED_JOIN")
+                && j.target > e && L < e && e < (int)ip.code.size()
+                && (ip.code[(size_t)e].op == 0x40 || ip.code[(size_t)e].op == 0x25)
+                && ip.code[(size_t)e].branch && ip.code[(size_t)e].target == j.target;
+            if (j.target <= e || shared_join) {
+                const int end = shared_join ? e : j.target;
                 EP cond = reg_test ? test_cond(in, pc) : compare(in, pc, false);
                 if (!cond || st.fail) return -1;
                 const auto env_before = st.env;
@@ -1226,6 +1252,12 @@ private:
     int step(int pc, int e) {
         const ir::IInsn& in = ip.code[(size_t)pc];
         const uint8_t op = in.op;
+        // The inverse inliner inserted this jump over its unreachable padding.
+        // The call and its result stay in the same constructor evaluation.
+        if (op == 0x40 && in.note == "__renovice_inline_padding" && in.target > pc && in.target <= e) {
+            st.branchy = true;
+            return in.target;
+        }
         if (in.branch) return branch(pc, e);
         if (op == 0x12) { def(in.A, mkconst(std::to_string((int)(int16_t)in.Bx)), pc); }
         else if (op == 0x4e) { def(in.A, konst(in.Bx), pc); }
@@ -1241,13 +1273,19 @@ private:
                 if (!st.fail) def(in.A, v, pc);
             } else {
                 EP v = read(in.B, pc);
-                if (!st.fail) def(in.A, mkreg(v->reg), pc);
+                const bool inline_arg = in.note == "__renovice_inline_argument";
+                if (!st.fail) def(in.A, mkreg(v->reg), pc, false, false, inline_arg ? -1 : pc);
             }
         }
         else if (op == 0x13) { auto v = node(EK::Upval); v->idx = in.B; def(in.A, v, pc); }
         else if (op == 0x17 || op == 0x46) {
             if (in.note.empty()) { bad(F_OP, pc); return -1; }
-            auto v = node(EK::Global); v->text = in.note; def(in.A, v, pc);
+            auto v = node(EK::Global); v->text = in.note;
+            // The inliner resolves this synthetic callee to an unchanged local.
+            const bool inline_callee = op == 0x17 && std::getenv("RENOVICE_INLINE_CTOR")
+                && in.note.rfind("__renovice_proto_", 0) == 0;
+            st.inlined_call = st.inlined_call || inline_callee;
+            def(in.A, v, pc, false, false, inline_callee ? -1 : pc);
         }
         else if (op == 0x3d) {
             auto v = node(EK::Field); v->a = read(in.B, pc); v->text = in.note;
@@ -1331,7 +1369,23 @@ private:
             else if (kc) { v->a = read(in.B, pc); v->b = konst(in.C); }
             else {
                 v->a = read(in.B, pc); v->b = read(in.C, pc);
-                if (!logical && (v->a->k == EK::Const || v->b->k == EK::Const)) { bad(F_CONST_OPERAND, pc); return -1; }
+                const bool left_constant = patched_table_compiler && v->a->k == EK::Const
+                    && v->b->k != EK::Const && (v->text == "+" || v->text == "*");
+                // The compiler falls back to register arithmetic when the
+                // right constant cannot fit in the eight-bit operand.
+                bool wide_right_constant = false;
+                if (patched_table_compiler && std::getenv("RENOVICE_CTOR_WIDE_RHS")
+                    && !logical && v->a->k != EK::Const && v->b->k == EK::Const
+                    && ip.consts.size() > 256) {
+                    const auto slot = std::find_if(ip.consts.begin(), ip.consts.end(), [&](const ir::KVal& k) {
+                        return k.kind == ir::KKind::Number && k.text == v->b->text;
+                    });
+                    wide_right_constant = slot != ip.consts.end() && slot - ip.consts.begin() >= 256;
+                }
+                if (!logical && !left_constant && !wide_right_constant
+                    && (v->a->k == EK::Const || v->b->k == EK::Const)) {
+                    bad(F_CONST_OPERAND, pc); return -1;
+                }
                 // AND/OR take the right operand as a local register (compileExprAndOr).
                 if (logical && pc_of(v->b) >= 0) { bad(F_CONST_OPERAND, pc); return -1; }
             }
@@ -1390,6 +1444,13 @@ private:
                 for (int q = last_arg + 1; q < fn_pc && q >= 0; ++q) {
                     const uint8_t o = ip.code[(size_t)q].op;
                     if (o == 0x19 || o == 0x10 || o == 0x0c || o == 0x26 || o == 0x4a) hinted = true;
+                }
+                if (!hinted && patched_table_compiler && nargs == 1 && last_arg > 0 && fn_pc == last_arg + 1) {
+                    // FASTCALL1 can precede its single argument's fallback MOVE.
+                    const ir::IInsn& move = ip.code[(size_t)last_arg];
+                    const ir::IInsn& hint = ip.code[(size_t)last_arg - 1];
+                    hinted = hint.name == "FASTCALL1" && move.name == "MOVE" && move.A == argbase
+                        && hint.B == move.B && hint.off + 4 + 4 * (size_t)hint.C == in.off;
                 }
                 if (fn_pc > last_arg && last_arg >= 0 && hinted) { fast_calls.insert(call.get()); keep.push_back(call); }
             }
@@ -1454,16 +1515,19 @@ private:
             if (st.fail) return -1;
             if (b.dup) {
                 if (op != 0x15) { bad(F_TEMPLATE, pc); return -1; }
-                // A constant record value printed inside the constructor is folded into the template
-                // by the compiler (no store); the stock store of a constant (`mSlot = 6` after
-                // DUPTABLE, RailjackLoadOut p83) has no constructor spelling.
-                if (v->k == EK::Const) { bad(F_TEMPLATE, pc); return -1; }
                 int at = -1;
                 for (int q = b.tpl_pos; q < (int)b.tpl_keys.size(); ++q) {
                     const int k = b.tpl_keys[(size_t)q];
                     if (k >= 0 && k < (int)ip.consts.size() && ip.consts[(size_t)k].str == in.note) { at = q; break; }
                 }
                 if (at < 0) { bad(F_TEMPLATE, pc); return -1; }
+                if (v->k == EK::Const) {
+                    // A grouped value preserves a store into an empty template slot.
+                    if (!patched_table_compiler || b.tpl_vals[(size_t)at] != 0xFFFFFFFFu) {
+                        bad(F_TEMPLATE, pc); return -1;
+                    }
+                    auto group = node(EK::Group); group->a = v; v = group;
+                }
                 b.tpl_stored[(size_t)at] = v;
                 b.tpl_pos = at + 1;
             } else {
@@ -2050,6 +2114,31 @@ inline void reconstruct_block(const ir::IProto& ip, int first, int last,
             else argend = argbase + nargs - (ismeth ? 1 : 0);
             for (int r = argbase; r < argend; ++r) call->list.push_back(env.get(r));
             call->nres = nres;
+            // A FASTCALL2K slow path materializes its operands before the
+            // function import. Recover the direct call so Luau can emit the
+            // original hint and fallback, including a literal nil operand.
+            if (std::getenv("RENOVICE_DIRECT_FASTCALL2K") && !ismeth && nargs == 2 && nres == 0
+                && i - first >= 4 && bo.stmts.size() >= 3) {
+                const auto& hint = ip.code[(size_t)i - 4];
+                const auto& move = ip.code[(size_t)i - 3];
+                const auto& literal = ip.code[(size_t)i - 2];
+                const auto& import = ip.code[(size_t)i - 1];
+                const size_t setup = bo.stmts.size() - 3;
+                if (hint.name == "FASTCALL2K" && hint.off + 4 + 4 * (size_t)hint.C == in.off
+                    && move.name == "MOVE" && move.A == in.A + 1 && move.B == hint.B && move.B < in.A
+                    && literal.name == "LOADK" && literal.A == in.A + 2 && literal.Bx == hint.aux
+                    && hint.aux < ip.consts.size()
+                    && import.name == "GETIMPORT" && import.A == in.A && !import.note.empty()
+                    && bo.stmts[setup].insn == i - 3 && bo.stmts[setup + 1].insn == i - 2
+                    && bo.stmts[setup + 2].insn == i - 1
+                    && !register_live_after(ip, i, in.A) && !register_live_after(ip, i, in.A + 1)
+                    && !register_live_after(ip, i, in.A + 2)) {
+                    call->a = mk(EK::Global);
+                    call->a->text = import.note;
+                    call->list = {mkreg(move.B), K(literal.Bx)};
+                    bo.stmts.resize(setup);
+                }
+            }
             if (!std::getenv("RENOVICE_NO_CALLCOALESCE")) {
                 // Fold only pure MOVE setup slots. Moving an arbitrary RHS into the call could move
                 // allocation or a nested call across observable statements; a register copy has no

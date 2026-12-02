@@ -27,6 +27,7 @@
 struct U44NameScan {
     std::array<std::set<std::string>, 2> hashed;   // 0 = global, 1 = field read
     std::array<std::set<std::string>, 2> strings;
+    std::set<uint32_t> global_reads, global_writes;
     std::map<std::string, std::string> import_classes;   // rendered path -> "HS.." when not default
     std::string failure;
 };
@@ -59,7 +60,27 @@ static bool u44_scan_import(const ir::IProto& proto, const ir::KVal& import, U44
     return true;
 }
 
-static bool u44_scan_names(const std::string& path, U44NameScan& scan) {
+static bool u44_has_closure_relay_if(const ir::IProto& proto) {
+    const auto& code = proto.code;
+    const int size = (int)code.size();
+    auto has_closure = [&](int first, int end) {
+        return std::any_of(code.begin() + first, code.begin() + end, [](const ir::IInsn& in) {
+            return in.name == "NEWCLOSURE" || in.name == "DUPCLOSURE";
+        });
+    };
+    for (int pc = 0; pc + 2 < size; ++pc) {
+        if (code[pc].name.rfind("JUMPIF", 0) != 0 || code[pc].target != pc + 2
+            || code[pc + 1].name != "JUMP") continue;
+        const int second = code[pc + 1].target;
+        if (second <= pc + 2 || second >= size || code[second - 1].name != "JUMP") continue;
+        const int join = code[second - 1].target;
+        if (join > second && join <= size && has_closure(pc + 2, second - 1)
+            && has_closure(second, join)) return true;
+    }
+    return false;
+}
+
+static bool u44_scan_names(const std::string& path, U44NameScan& scan, std::set<int>* relay_parents = nullptr) {
     const std::string bytes = read_de_input(path);
     if (bytes.empty() && !g_input_profile_failure.empty()) { scan.failure = g_input_profile_failure; return false; }
     de::Module module;
@@ -68,6 +89,7 @@ static bool u44_scan_names(const std::string& path, U44NameScan& scan) {
     const std::vector<std::string> pool = ir::parse_pool(bytes);
     for (size_t index = 0; index < module.protos.size(); ++index) {
         const ir::IProto proto = ir_annotate(module.protos[index], (int)index, pool, g_nb);
+        if (relay_parents && u44_has_closure_relay_if(proto)) relay_parents->insert((int)index);
         for (const ir::KVal& constant : proto.consts)
             if (constant.kind == ir::KKind::Import && !u44_scan_import(proto, constant, scan)) return false;
         for (const ir::IInsn& instruction : proto.code) {
@@ -77,7 +99,11 @@ static bool u44_scan_names(const std::string& path, U44NameScan& scan) {
             // An out-of-range key is the annotator's to report; it is not a name-class decision.
             if (key >= proto.consts.size()) continue;
             const ir::KKind kind = proto.consts[key].kind;
-            if (kind == ir::KKind::NameHash) scan.hashed[name_class].insert(instruction.note);
+            if (kind == ir::KKind::NameHash) {
+                scan.hashed[name_class].insert(instruction.note);
+                if (instruction.op == 0x17) scan.global_reads.insert(proto.consts[key].hash);
+                if (instruction.op == 0x02) scan.global_writes.insert(proto.consts[key].hash);
+            }
             else if (kind == ir::KKind::Str) scan.strings[name_class].insert(instruction.note);
             else continue;
         }
@@ -87,7 +113,7 @@ static bool u44_scan_names(const std::string& path, U44NameScan& scan) {
 
 // Enable the U44 input profile (or, for a module valid only under U43, route it through its own
 // profile: select_u44_entry_profile) and precompute the module's mixed hashed/string spellings.
-static bool u44_prepare(const std::string& path, std::string& failure) {
+static bool u44_prepare(const std::string& path, std::string& failure, std::set<int>* relay_parents = nullptr) {
     select_u44_entry_profile(path);
     g_raw_hash_names = true;
     static std::unordered_set<uint32_t> module_words;
@@ -103,8 +129,12 @@ static bool u44_prepare(const std::string& path, std::string& failure) {
     ir_load_namebase();
     g_nb_filter = nullptr;
     g_u44_mixed_names.clear();
+    g_u44_unwritten_globals.clear();
     U44NameScan scan;
-    if (!u44_scan_names(path, scan)) { failure = scan.failure; return false; }
+    if (!u44_scan_names(path, scan, relay_parents)) { failure = scan.failure; return false; }
+    if (std::getenv("RENOVICE_DYNAMIC_GLOBAL_UNWRITTEN"))
+        for (uint32_t hash : scan.global_reads)
+            if (!scan.global_writes.count(hash)) g_u44_unwritten_globals.insert(hash);
     for (int name_class = 0; name_class < 2; ++name_class)
         for (const std::string& name : scan.hashed[name_class])
             if (scan.strings[name_class].count(name)) g_u44_mixed_names.insert({name_class, name});
@@ -127,6 +157,9 @@ static bool u44_source_header(const std::string& path, std::string& header, std:
     for (const std::string& name : scan.hashed[1]) out += tc::hashed_field_directive_prefix() + name + "\n";
     for (const auto& item : scan.import_classes)
         out += tc::import_class_directive_prefix() + item.first + "=" + item.second + "\n";
+    for (const std::string& name : scan.hashed[0])
+        if (tc::dynamic_global_alias(name))
+            out += "if false then " + name + " = nil end\n";
     header = out;
     return true;
 }
@@ -155,6 +188,7 @@ static long sc_fold_field(const std::string& text, const std::string& key) {
 struct ScFoldScore {
     long cfg = -1, hash = -1, str = -1, key = -1, df = -1, protos = -1, df_protos = -1;
     bool built = false;
+    bool return_guard_mismatch = false;
     std::set<int> bad;   // prototypes any identity gate reports (`proto N ...` lines)
     // Every identity count equals the prototype count: nothing can beat this rendering.
     bool perfect() const {
@@ -177,6 +211,7 @@ static ScFoldScore sc_fold_score(const std::string& input, const std::string& so
     const std::string con = con_at == std::string::npos ? std::string() : all.substr(con_at);
     const std::string df = df_at == std::string::npos ? std::string() : all.substr(df_at);
     score.cfg = sc_fold_field(cfg, "cfg_equal");
+    score.return_guard_mismatch = cfg.find("class=\"LABEL RETURN -> IF TRUTHY\"") != std::string::npos;
     score.hash = sc_fold_field(con, "hash_equal");
     score.str = sc_fold_field(con, "string_equal");
     score.key = sc_fold_field(con, "keyuse_equal");
@@ -219,7 +254,8 @@ static int cmd_decompile_mod_u44(int argc, char** argv) {
     g_sc_expr_fold_wide = !std::getenv("RENOVICE_NO_SC_EXPR_FOLD")
                        && !std::getenv("RENOVICE_SC_EXPR_FOLD_CHILD")
                        && !std::getenv("RENOVICE_NO_SC_EXPR_FOLD_SELECT");
-    if (!u44_prepare(argv[2], failure)) {
+    std::set<int> relay_parents;
+    if (!u44_prepare(argv[2], failure, std::getenv("RENOVICE_TRY_RELAY_IF") ? &relay_parents : nullptr)) {
         std::fprintf(stderr, "decompile-mod-u44: %s\n", failure.c_str()); return 1;
     }
     stamp("u44_prepare");
@@ -413,18 +449,90 @@ static int cmd_decompile_mod_u44(int argc, char** argv) {
                     if (c.second && c.first.find("RENOVICE_INLINE_LOCAL_DECL") != std::string::npos) keep.push_back(c);
                 cands.swap(keep);
             }
+            // With a single failing prototype, try the targeted no-value-flip
+            // render before spending the budget on broader variants.
+            if (small_enough && cur.bad.size() == 1) {
+                const std::pair<std::string, bool> targeted{
+                    wide_env + ";RENOVICE_INVERSE_STACK_LOCALS=1;RENOVICE_STACK_NO_VALUE_FLIP=1", true};
+                const auto early = cands.begin() + 1;
+                const auto found = std::find(early, cands.end(), targeted);
+                if (found != cands.end()) std::rotate(early, found, found + 1);
+            }
+            // A legal fallthrough can let the walker replace a formerly rejected prototype.
+            // Score the previous fallback too if the first render still loses dataflow.
+            if (!cands.empty() && small_enough) {
+                const std::string prior = cands.front().first + ";RENOVICE_INVERSE_NO_NEXT_JUMP=1";
+                cands.insert(cands.begin() + 1, {prior, cands.front().second});
+            }
+            // Try compact reconstruction alongside the existing padded
+            // candidates. Some valid inverse renders still need their padding.
+            const bool try_compact_inline = std::getenv("RENOVICE_INLINE_CTOR_COMPACT") != nullptr;
+            if (try_compact_inline) {
+                if (!cands.empty()) {
+                    const std::string compact = cands.front().first + ";RENOVICE_INLINE_CTOR_COMPACT=1";
+                    cands.insert(cands.begin() + 1, {compact, cands.front().second});
+                }
+                _putenv("RENOVICE_INLINE_CTOR_COMPACT=");
+            }
+            // Comparison-tail folding can change the shape needed by other
+            // prototypes. Score it alongside the ordinary inverse render.
+            const bool try_compare_tail = std::getenv("RENOVICE_INVERSE_COMPARE_TAIL") != nullptr;
+            if (try_compare_tail) {
+                if (!cands.empty()) {
+                    const std::string compare_tail = cands.front().first + ";RENOVICE_INVERSE_COMPARE_TAIL=1";
+                    cands.insert(cands.begin() + 1, {compare_tail, cands.front().second});
+                }
+                _putenv("RENOVICE_INVERSE_COMPARE_TAIL=");
+            }
+            // A reversed arm renumbers its children. Only re-emit the failing
+            // parents that own the arm order, leaving the child renderers alone.
+            std::string ordered_parents;
+            for (int parent : relay_parents) {
+                if (!cur.bad.count(parent)) continue;
+                ordered_parents += (ordered_parents.empty() ? "" : ",") + std::to_string(parent);
+            }
+            if (!ordered_parents.empty())
+                cands.insert(cands.begin(), {
+                    "RENOVICE_INVERSE_RELAY_IF=1;RENOVICE_INVERSE_STACK_LOCALS=1", true});
+            // A return traded for a predicate is the useful signal for
+            // testing the compact guard. Keep the existing ordinary candidates.
+            if (small_enough && cur.return_guard_mismatch && std::getenv("RENOVICE_TRY_INLINE_RETURN_GUARD")) {
+                const std::string guard = "RENOVICE_INLINE_RETURN_GUARD=1;RENOVICE_INVERSE_STACK_LOCALS=1;"
+                                          "RENOVICE_INLINE_CALLS=1;RENOVICE_INLINE_LOCAL_DECL=1";
+                cands.insert(cands.begin(), {chosen_env.empty() ? guard : chosen_env + ";" + guard, true});
+            }
+            std::string unfold_bad;
+            if (small_enough && std::getenv("RENOVICE_TRY_INVERSE_UNFOLD_BAD")) {
+                // Keep wide expression recovery outside the targeted walker
+                // region. A failing prototype may need the raw branch order.
+                unfold_bad = "RENOVICE_SC_EXPR_FOLD_LEVELS=";
+                for (long proto = 0; proto < cur.protos; ++proto)
+                    unfold_bad += (proto ? "," : "") + std::to_string(proto)
+                        + (cur.bad.count((int)proto) ? ":0" : ":2");
+                unfold_bad += ";RENOVICE_INVERSE_STACK_LOCALS=1";
+                cands.push_back({unfold_bad, true});
+            }
             std::set<std::pair<std::string, bool>> seen;
             for (int pass = 0; pass < (int)cands.size(); ++pass) {
                 const std::string env = cands[(size_t)pass].first;
+                if (env.find("RENOVICE_INVERSE_NO_NEXT_JUMP=1") != std::string::npos
+                    && best.df >= best.df_protos) continue;
                 if (!seen.insert(cands[(size_t)pass]).second) continue;
                 // time budget: the gates run each module under a fixed timeout; a large module's
                 // extra renders must not turn a correct production decompile into a timeout
-                if (std::chrono::duration<double>(std::chrono::steady_clock::now() - stage_start).count() > 90.0)
-                    break;
-                _putenv("RENOVICE_SC_EXPR_FOLD_CHILD=1");
+                const bool late_candidate = !unfold_bad.empty() && env == unfold_bad;
+                if (!late_candidate
+                    && std::chrono::duration<double>(std::chrono::steady_clock::now() - stage_start).count() > 90.0)
+                    continue;
+                const bool ordered = env.find("RENOVICE_INVERSE_RELAY_IF=1") != std::string::npos;
+                _putenv(ordered ? "RENOVICE_SC_EXPR_FOLD_CHILD=" : "RENOVICE_SC_EXPR_FOLD_CHILD=1");
                 _putenv("RENOVICE_INVERSE_CHILD=1");
                 _putenv("RENOVICE_INVERSE_EMIT=1");
-                if (cands[(size_t)pass].second) _putenv(("RENOVICE_INVERSE_PROTOS=" + protos).c_str());
+                if (cands[(size_t)pass].second) {
+                    _putenv(("RENOVICE_INVERSE_PROTOS=" + (ordered ? ordered_parents : protos)).c_str());
+                }
+                if (ordered && std::getenv("RENOVICE_INVERSE_TRACE"))
+                    std::fprintf(stderr, "INVERSE_RELAY_IF_PARENTS %s\n", ordered_parents.c_str());
                 std::vector<std::string> parts;
                 for (size_t at = 0; at <= env.size() && !env.empty();) {
                     size_t e = env.find(';', at); if (e == std::string::npos) e = env.size();
@@ -457,6 +565,8 @@ static int cmd_decompile_mod_u44(int argc, char** argv) {
                                  better ? "taken" : "kept");
                 if (best.perfect()) break;
             }
+            if (try_compact_inline) _putenv("RENOVICE_INLINE_CTOR_COMPACT=1");
+            if (try_compare_tail) _putenv("RENOVICE_INVERSE_COMPARE_TAIL=1");
         }
         for (const char* suffix : {".cur.luau", ".cur.lua_B", ".inv.luau", ".inv.lua_B", ""}) {
             std::error_code ec; fs::remove(long_path(std::string(stem) + suffix), ec);

@@ -310,6 +310,8 @@ struct Emitter {
     struct EscapeContext {
         std::set<int> domain;
         std::string selector;
+        std::map<int, int> private_arms;
+        std::set<int> emitted_arms;
     };
     std::vector<EscapeContext> escape_stack;
     // Break arms printed inside their loop (see BREAK ARM INSIDE ITS LOOP in the IfThen emitter):
@@ -324,6 +326,21 @@ struct Emitter {
 
     void emit_escape_assign(int target, int depth) {
         if (!escape_target_is_external(target)) return;
+        const EscapeContext& escape = escape_stack.back();
+        const auto arm = escape.private_arms.find(target);
+        if (arm != escape.private_arms.end()) {
+            // This block executes on the break path. Render it while the
+            // source for loop's iteration bindings are still in scope.
+            const bool saved_dispatch = dispatcher_owns_branch;
+            const int saved_arm = block_exit_arm_target;
+            const int join = arm->second;
+            dispatcher_owns_branch = true;
+            emit_block(target, depth);
+            dispatcher_owns_branch = saved_dispatch;
+            block_exit_arm_target = saved_arm;
+            escape_stack.back().emitted_arms.insert(target);
+            target = join;
+        }
         out += ind(depth) + escape_stack.back().selector + " = " + std::to_string(target) + "\n";
     }
 
@@ -6194,7 +6211,9 @@ inexact_selector_fallback:
                 if (disable_scc_dispatch || !state_set.count(initial_state))
                     initial_state = states.empty() ? bl[0] : states[0];
                 out += ind(depth) + "local " + pv + " = " + std::to_string(initial_state) + "\n";
+                std::set<int> moved_break_arms;
                 auto emit_state = [&](int b2, int guard_depth) {
+                    if (moved_break_arms.count(b2)) return;
                     int d2 = guard_depth + 1;
                     out += ind(guard_depth) + "if " + pv + " == " + std::to_string(b2) + " then\n";
                     // WHOLE-PART state: emit the child region intact, then take its single exit.
@@ -6208,6 +6227,20 @@ inexact_selector_fallback:
                         int default_exit = part_default_exit[p];
                         const std::set<int>& ex = part_exit[p];
                         if (state_prep.count(b2)) {
+                            if (std::getenv("RENOVICE_INLINE_PROPER_BREAK_ARM") && ex.count(default_exit)) {
+                                for (int target : ex) {
+                                    if (target <= b2 || target == initial_state || target == default_exit
+                                        || !inreg.count(target) || st_of(target) != target
+                                        || state_part.count(target)) continue;
+                                    const st::Node& arm = g->n[target];
+                                    if (arm.first < 0 || arm.last <= arm.first || arm.preds.size() != 1
+                                        || !ec.domain.count(*arm.preds.begin())
+                                        || ip->code[arm.last].name != "JUMP"
+                                        || (arm.succ_true >= 0 ? arm.succ_true : arm.succ_false) != default_exit)
+                                        continue;
+                                    ec.private_arms.emplace(target, default_exit);
+                                }
+                            }
                             std::string hdr;
                             if (!for_header(state_prep[b2], hdr))
                                 throw std::runtime_error("coalesced FORNPREP lost its header");
@@ -6241,6 +6274,8 @@ inexact_selector_fallback:
                             } else {
                                 emit_region(p, d2 + 1);
                             }
+                            const auto emitted_arms = escape_stack.back().emitted_arms;
+                            moved_break_arms.insert(emitted_arms.begin(), emitted_arms.end());
                             escape_stack.pop_back(); --loop_depth; loop_blocks = saved_blocks;
                             out += ind(d2) + "end\n";
                             if (default_exit >= 0)
@@ -6248,6 +6283,7 @@ inexact_selector_fallback:
                                      + " = " + std::to_string(default_exit) + " end\n";
                             bool first_exit = true;
                             for (int t : ex) {
+                                if (emitted_arms.count(t)) continue;
                                 out += ind(d2) + std::string(first_exit ? "if " : "elseif ")
                                      + ec.selector + " == " + std::to_string(t) + " then\n";
                                 int state_target = st_of(t);
@@ -6288,6 +6324,58 @@ inexact_selector_fallback:
                         }
                         out += ind(guard_depth) + "end\n";
                         return;
+                    }
+                    if (std::getenv("RENOVICE_CAPTURE_DIAMOND") && escape_stack.empty()
+                        && !cyclic_scc.count(b2) && renderable_cond(b2)) {
+                        const st::Node& head = g->n[b2];
+                        const int arm = head.succ_false;
+                        const int join = head.succ_true;
+                        auto private_state = [&](int block) {
+                            return block > b2 && block != initial_state && state_set.count(block)
+                                && !state_part.count(block) && !cyclic_scc.count(block)
+                                && !moved_break_arms.count(block);
+                        };
+                        if (arm != join && private_state(arm) && private_state(join)) {
+                            const st::Node& body = g->n[arm];
+                            const st::Node& close = g->n[join];
+                            const auto& end_scope = ip->code[close.first];
+                            const int following = close.succ_true >= 0 ? close.succ_true : close.succ_false;
+                            const int reg = end_scope.A;
+                            // Both paths close the same private capture. Keep the closure and the
+                            // CLOSEUPVALS marker in one lexical block for scoped_captures.
+                            const bool edges = body.preds == std::vector<int>{b2}
+                                && state_succ[arm] == std::set<int>{join}
+                                && std::set<int>(close.preds.begin(), close.preds.end())
+                                    == std::set<int>{b2, arm}
+                                && state_succ[join] == std::set<int>{following}
+                                && following > join && state_set.count(following);
+                            if (edges && close.first == close.last && end_scope.op == 0x39
+                                && !body.is_return && !renderable_cond(arm) && reg >= ip->nparams
+                                && !ex::register_live_after(*ip, close.first, reg)) {
+                                const auto& first = ip->code[head.first];
+                                const auto caps = scap::closure_sites(*ip);
+                                const bool local = first.A == reg && first.name == "LOADB" && first.C == 0
+                                    && std::any_of(caps.begin(), caps.end(), [&](const scap::Site& site) {
+                                        return site.pc > head.first && site.pc < head.last
+                                            && std::find(site.captures.begin(), site.captures.end(),
+                                                         std::make_pair(1, reg)) != site.captures.end();
+                                    });
+                                if (local) {
+                                    dispatcher_owns_branch = true;
+                                    emit_block(b2, d2);
+                                    out += ind(d2) + "if " + cond_of(b2, true) + " then\n";
+                                    emit_block(arm, d2 + 1);
+                                    out += ind(d2) + "end\n";
+                                    emit_block(join, d2);
+                                    dispatcher_owns_branch = false;
+                                    out += ind(d2) + pv + " = " + std::to_string(following) + "\n";
+                                    out += ind(guard_depth) + "end\n";
+                                    moved_break_arms.insert(arm);
+                                    moved_break_arms.insert(join);
+                                    return;
+                                }
+                            }
+                        }
                     }
                     dispatcher_owns_branch = true;
                     emit_block(b2, d2);
@@ -6511,12 +6599,20 @@ inexact_selector_fallback:
         };
         // bytecode verdicts per textual definition: (line, register) -> temporary?
         std::map<std::pair<size_t, int>, bool> verdict;
+        std::set<std::pair<size_t, int>> materialized_comparisons;
         // instruction tags ` --@pc` (emitted for this pass) give each assignment its definition
         for (size_t li = 0; li < lines.size(); ++li) {
             const size_t tag = lines[li].rfind(" --@");
             if (tag == std::string::npos) continue;
+            const bool materialized = lines[li].compare(tag, std::string::npos, " --@cmp-value") == 0;
             const int pc = std::atoi(lines[li].c_str() + tag + 4);
             lines[li].resize(tag);
+            if (materialized) {
+                size_t rhs = 0;
+                for (int r : targets(trim(lines[li]), rhs))
+                    materialized_comparisons.emplace(li, r);
+                continue;
+            }
             if (!bmap) continue;
             const auto at = bmap->find(pc);
             if (at == bmap->end()) continue;
@@ -6903,7 +6999,10 @@ inexact_selector_fallback:
                 int reads = 0, level = 0;
                 bool nested_rewrite = false;
                 int rewrite_level = 0;
-                if (forced.count({li, R})) { reads = 2; goto decided; }
+                if (forced.count({li, R}) || materialized_comparisons.count({li, R})) {
+                    reads = 2;
+                    goto decided;
+                }
                 {
                     const auto known = verdict.find({li, R});
                     if (known != verdict.end() && known->second && std::getenv("RENOVICE_STACK_BYTECODE_TEMPS")) {
@@ -8037,6 +8136,68 @@ inexact_selector_fallback:
             body.swap(named);
         }
         return localized;
+    }
+
+    // Keep a call result and its in-place truthiness test on one lexical
+    // register. Assigning to the flat frame first introduces a MOVE before
+    // the test and can make the compiler's branch shape differ from stock.
+    void localize_call_truthiness_tails(std::string& body) const {
+        const auto& code = ip->code;
+        const bool allow_register_fallback = std::getenv("RENOVICE_CALL_REGISTER_TAIL_LOCAL") != nullptr;
+        for (size_t pc = 1; pc + 3 < code.size(); ++pc) {
+            const auto& method = code[pc - 1];
+            const auto& call = code[pc];
+            const auto& test = code[pc + 1];
+            const auto& fallback = code[pc + 2];
+            if (method.name != "NAMECALL" || method.note.empty()
+                || call.name != "CALL" || call.C != 2 || method.A != call.A
+                || test.name != "JUMPIF" || test.A != call.A || test.target != (int)pc + 3
+                || fallback.A != call.A)
+                continue;
+
+            const bool register_fallback = allow_register_fallback && call.B == 3
+                && fallback.name == "MOVE" && fallback.B != call.A;
+            if (!register_fallback && (fallback.name != "LOADB" || fallback.B || fallback.C)) continue;
+            const std::string reg = R(call.A);
+            const std::string alternative = register_fallback ? R(fallback.B) : "false";
+            const std::string assignment = reg + " = ";
+            const size_t pos = body.find(assignment);
+            if (pos == std::string::npos) continue;
+            // Match the exact rendering of this bytecode shape. Leave alone
+            // folded expressions, state dispatch and ambiguous same-name calls.
+            const std::string method_call = ":" + method.note + "(";
+            std::string exact_call;
+            if (register_fallback) {
+                int argument = call.A + 2;
+                if (pc >= 2 && code[pc - 2].name == "MOVE" && code[pc - 2].A == argument)
+                    argument = code[pc - 2].B;
+                exact_call = R(method.B) + method_call + R(argument) + ")";
+            }
+            size_t start = std::string::npos, end = std::string::npos;
+            std::string pad, rhs, tail;
+            for (size_t at = pos; at != std::string::npos; at = body.find(assignment, at + 1)) {
+                const size_t line = body.rfind('\n', at);
+                const size_t first = line == std::string::npos ? 0 : line + 1;
+                const size_t eol = body.find('\n', at);
+                if (eol == std::string::npos
+                    || body.find_first_not_of(' ', first) != at) continue;
+                const std::string value = body.substr(at + assignment.size(), eol - at - assignment.size());
+                if (value.empty() || value.back() != ')' || value.find(method_call) == std::string::npos) continue;
+                if (!exact_call.empty() && value != exact_call) continue;
+                const std::string indent = body.substr(first, at - first);
+                const std::string expected = "\n" + indent + "if not " + reg + " then\n"
+                    + indent + "  " + reg + " = " + alternative + "\n" + indent + "end\n";
+                if (body.compare(eol, expected.size(), expected) != 0) continue;
+                if (start != std::string::npos) { start = std::string::npos; break; }
+                start = first; end = eol + expected.size(); pad = indent; rhs = value;
+            }
+            if (start == std::string::npos) continue;
+            const std::string local = "__renovice_call_result_" + std::to_string(pc);
+            const std::string text = pad + "local " + local + " = " + rhs + "\n"
+                + pad + "if not " + local + " then\n" + pad + "  " + local + " = " + alternative + "\n"
+                + pad + "end\n" + pad + assignment + local + "\n";
+            body.replace(start, end - start, text);
+        }
     }
 
     // Luau expands the compact raw-FORNPREP range predicate into two sign decisions with a zero
@@ -15104,12 +15265,20 @@ inexact_selector_fallback:
             }
 
             const std::string prefix(indent, ' ');
-            std::vector<std::string> replacement = {
-                prefix + "do",
-                prefix + "  local __renovice_unused_condition_" + std::to_string(serial++)
-                    + " = " + condition,
-                prefix + "end"
-            };
+            std::vector<std::string> replacement;
+            if (empty && std::getenv("RENOVICE_KEEP_EMPTY_COMPARE_BRANCH")
+                && condition.find("__renovice_state_") == std::string::npos) {
+                // Preserve evaluation as a branch without materializing a
+                // boolean result that the stock continuation does not use.
+                replacement = {prefix + "if " + condition + " then", prefix + "end"};
+            } else {
+                replacement = {
+                    prefix + "do",
+                    prefix + "  local __renovice_unused_condition_" + std::to_string(serial++)
+                        + " = " + condition,
+                    prefix + "end"
+                };
+            }
             const size_t count = diamond ? 5 : 2;
             lines.erase(lines.begin() + (std::ptrdiff_t)i,
                         lines.begin() + (std::ptrdiff_t)(i + count));
@@ -18592,6 +18761,7 @@ inexact_selector_fallback:
                 std::getenv("RENOVICE_CFG_CANONICAL_GUARDED_DISPATCH");
             out += ind(indent) + "local " + selector + " = "
                  + std::to_string(guarded_dispatch ? canonical_state.at(start) : -1) + "\n";
+            std::set<int> folded_states;
             auto emit_transition = [&](int block, int body_indent) -> bool {
                 auto state_of = [&](int target) {
                     auto canonical = canonical_state.find(target);
@@ -18614,9 +18784,50 @@ inexact_selector_fallback:
                          + std::to_string(state_of(outside)) + "\n";
                     return true;
                 }
+                const st::Node& node = g->n[block];
+                if (std::getenv("RENOVICE_CFG_VALUE_CHAIN") && renderable_cond(block)) {
+                    const int join = node.succ_true;
+                    const auto& head = ip->code[node.first];
+                    const std::string op = ip->code[node.last].name;
+                    if (head.name == "MOVE" && join > block && canonical_state.count(join)
+                        && (op == "JUMPIF" || op == "JUMPIFNOT")) {
+                        std::vector<int> members, sources;
+                        int prev = -1;
+                        for (int cur = block; cur >= 0 && cur < join; ) {
+                            const st::Node& part = g->n[cur];
+                            if (!canonical_state.count(cur) || atomic_loop_preps.count(cur)
+                                || emitted.count(cur)
+                                || (prev >= 0 && part.preds != std::vector<int>{prev})) break;
+                            const auto& move = ip->code[part.first];
+                            if (move.name != "MOVE" || move.A != head.A || move.B == head.A) break;
+                            sources.push_back(move.B);
+                            members.push_back(cur);
+                            if (part.first == part.last) {
+                                const int next = part.succ_true >= 0 ? part.succ_true : part.succ_false;
+                                if (part.is_branch || part.is_return || next != join || sources.size() < 3)
+                                    break;
+                                const char* conjunction = op == "JUMPIF" ? " or " : " and ";
+                                out += ind(body_indent) + R(head.A) + " = (" + R(sources.front());
+                                for (size_t q = 1; q < sources.size(); ++q)
+                                    out += conjunction + R(sources[q]);
+                                out += ")\n" + ind(body_indent) + selector + " = "
+                                    + std::to_string(state_of(join)) + "\n";
+                                maxreg = std::max(maxreg, std::max((int)head.A,
+                                    *std::max_element(sources.begin(), sources.end())));
+                                emitted.insert(members.begin(), members.end());
+                                folded_states.insert(members.begin() + 1, members.end());
+                                return true;
+                            }
+                            const auto& test = ip->code[part.last];
+                            if (part.last != part.first + 1 || test.name != op || test.A != head.A
+                                || part.succ_true != join || part.succ_false <= cur) break;
+                            prev = cur;
+                            cur = part.succ_false;
+                        }
+                    }
+                }
                 emit_block(block, body_indent);
                 emitted.insert(block);
-                const st::Node& node = g->n[block];
                 if (node.is_return || (node.succ_true < 0 && node.succ_false < 0))
                     return true;
                 const int on_true = state_of(node.succ_true);
@@ -18643,6 +18854,7 @@ inexact_selector_fallback:
             }
             for (size_t index = first_guarded; index < order.size(); ++index) {
                 const int block = order[index];
+                if (folded_states.count(block)) continue;
                 out += ind(indent) + "if " + selector + " == "
                      + std::to_string(canonical_state.at(block)) + " then\n";
                 if (!emit_transition(block, indent + 1)) return false;
@@ -20496,6 +20708,7 @@ inexact_selector_fallback:
         const bool stack_mode = inverse_rendered && std::getenv("RENOVICE_INVERSE_STACK_LOCALS");
         scap::scope_captured_block_locals(body, *ip);
         scap::unshare_snapshot_closures(body, *ip);
+        if (std::getenv("RENOVICE_CALL_FALSE_TAIL_LOCAL")) localize_call_truthiness_tails(body);
         if (std::getenv("RENOVICE_EMIT_RAW_BODY_TRACE"))
             std::fprintf(stderr, "RAW_BODY pidx=%d\n%sEND_RAW_BODY\n", pidx, body.c_str());
         // STACK LOCALS (walker bodies): rebuild declarations on the raw body; a rebuilt body skips

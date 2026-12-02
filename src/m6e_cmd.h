@@ -1511,8 +1511,9 @@ static bool decompile_module_source(const std::string& path, std::string& src, s
         return false;
     }
     compute_shared_protos(m);
+    const auto rendered_bindings = inl::rendered_root_bindings(src);
     src = inline_closures(src, m, pool, 0);
-    inl::resolve(src);
+    inl::resolve(src, rendered_bindings);
     // A statement that begins with `(` (`(a.b).c = 0`, `(f)(x)`) after an expression statement is
     // ambiguous Luau syntax ("could also be a start of new statement"): give it a leading `;`.
     // RENOVICE_NO_PAREN_STATEMENT_SEMI disables it.

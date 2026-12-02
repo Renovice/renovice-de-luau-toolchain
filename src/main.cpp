@@ -1494,6 +1494,7 @@ static void select_u44_entry_profile(const std::string& path) {
 // (0 = global, 1 = field read) spellings that occur BOTH hashed and string-keyed in one module.
 // Their hashed occurrences render with the exact raw suffix so both classes survive the source.
 static std::set<std::pair<int, std::string>> g_u44_mixed_names;
+static std::set<uint32_t> g_u44_unwritten_globals;
 static int u44_name_class(uint8_t op) { return (op == 0x17 || op == 0x02) ? 0 : (op == 0x3d ? 1 : -1); }
 static std::string raw_hash_alias(const std::string& name, uint32_t hash) {
     uint32_t existing = 0;
@@ -1650,6 +1651,34 @@ static ir::IProto ir_annotate(const de::Proto& p, int pidx,
         }
         return &k;
     };
+    // When a mixed-class read needs a raw alias, NAMECALL must use the same
+    // spelling if it shares that exact constant slot. Otherwise Luau interns
+    // two spellings that the transcoder turns into duplicate hashes.
+    std::set<uint32_t> aliased_call_keys;
+    if ((g_input_profile_u44 || g_raw_hash_names) && !g_u44_mixed_names.empty()) {
+        for (const ir::IInsn& in : ip.code) {
+            const int name_class = u44_name_class(in.op);
+            if (name_class < 0) continue;
+            const uint32_t key = in.aux & 0xffffu;
+            if (key >= ip.consts.size()) continue;
+            const ir::KVal& k = ip.consts[key];
+            if (k.kind == ir::KKind::NameHash && g_u44_mixed_names.count({name_class, k.str}))
+                aliased_call_keys.insert(key);
+        }
+    }
+
+    // Keep an explicit GETGLOBAL separate from imported uses of the same
+    // stock constant. The raw source header marks the alias mutable while
+    // the transcoder rejoins it to the native slot.
+    std::set<uint32_t> imported_name_slots;
+    if (g_raw_hash_names && std::getenv("RENOVICE_DYNAMIC_GLOBAL_ALIAS"))
+        for (const auto& k : ip.consts) {
+            if (k.kind != ir::KKind::Import) continue;
+            int count = 0, parts[3];
+            ir::import_parts(k.import_id, count, parts);
+            if (count > 0) imported_name_slots.insert(static_cast<uint32_t>(parts[0]));
+        }
+
     // annotate
     for (ir::IInsn& in : ip.code) {
         if (in.branch) {
@@ -1668,7 +1697,7 @@ static ir::IProto ir_annotate(const de::Proto& p, int pidx,
             const ir::KVal* k = kref(in, (int)(in.aux & 0xffff), "name");
             in.note = k ? k->str : "";
             if ((g_input_profile_u44 || g_raw_hash_names) && k && k->kind == ir::KKind::NameHash
-                && !ex::is_ident(in.note))
+                && (!ex::is_ident(in.note) || aliased_call_keys.count(in.aux & 0xffffu)))
                 in.note = raw_hash_alias(in.note, k->hash);
             std::snprintf(buf,sizeof buf,"R%d R%d :%s", in.A, in.B, in.note.c_str());
         } else if (k_aux_str(in.op)) {                              // GET/SETFIELD, GET/SETGLOBAL
@@ -1679,6 +1708,12 @@ static ir::IProto ir_annotate(const de::Proto& p, int pidx,
                 if (!ex::is_ident(in.note)
                     || (name_class >= 0 && g_u44_mixed_names.count({name_class, in.note})))
                     in.note = raw_hash_alias(in.note, k->hash);
+                if (in.op == 0x17 && (imported_name_slots.count(in.aux & 0xffffu)
+                    || g_u44_unwritten_globals.count(k->hash))) {
+                    char hash[9];
+                    std::snprintf(hash, sizeof hash, "%08x", k->hash);
+                    in.note = std::string(tc::dynamic_global_prefix) + hash;
+                }
             }
             if (in.op==0x3d)      std::snprintf(buf,sizeof buf,"R%d <- R%d.%s", in.A, in.B, in.note.c_str());
             else if (in.op==0x15) std::snprintf(buf,sizeof buf,"R%d.%s <- R%d", in.B, in.note.c_str(), in.A);
