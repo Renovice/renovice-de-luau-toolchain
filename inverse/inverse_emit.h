@@ -122,7 +122,9 @@ private:
     // `if cond then break/continue end` / plain jump statements
     bool jump_stmt(int target, const EmitCtx& ctx, int depth, int pc, const std::string& cond) {
         if (target == ctx.escape && ctx.escape >= 0) {
-            std::string statements = ctx.escape_selector + " = 1; break";
+            std::string statements = ctx.escape_selector.empty()
+                ? std::string("break")
+                : (ctx.escape_selector + " = 1; break");
             if (!cond.empty()) statements = "if " + cond + " then " + statements + " end";
             E.out += ind(depth) + statements + "\n";
             return true;
@@ -262,10 +264,35 @@ private:
                         }
                     }
                 }
+                bool hoist_const_escape = false;
+                if (cand_esc == latch + 2 && one_const && !std::getenv("RENOVICE_NO_INVERSE_HOIST_EXHAUSTION_CONST")) {
+                    const int R = ex0.A;
+                    bool safe_hoist = !live_at(last + 1, R);
+                    for (int q = last + 1; q < latch && safe_hoist; ++q) {
+                        std::set<int> u, d;
+                        if (!lv::register_effects(ip, I(q), u, d)) { safe_hoist = false; break; }
+                        if (u.count(R)) { safe_hoist = false; break; }
+                        if (d.count(R)) {
+                            // Only safe if every write to R inside the loop is immediately
+                            // followed by an unconditional escape jump to cand_esc.
+                            if (!(q + 1 < latch && I(q + 1).name == "JUMP" && I(q + 1).target == cand_esc))
+                                safe_hoist = false;
+                        }
+                    }
+                    if (safe_hoist && node_at[(size_t)(latch + 1)] >= 0
+                        && g.n[(size_t)node_at[(size_t)(latch + 1)]].first == latch + 1
+                        && g.n[(size_t)node_at[(size_t)(latch + 1)]].last == latch + 1) {
+                        hoist_const_escape = true;
+                    }
+                }
                 if (cand_esc >= 0) {
                     in.escape = cand_esc;
-                    in.escape_selector = "__renovice_state_" + std::to_string(last);
-                    E.out += ind(depth) + "local " + in.escape_selector + " = 0\n";
+                    if (hoist_const_escape) {
+                        E.emit_block(node_at[(size_t)(latch + 1)], depth);
+                    } else {
+                        in.escape_selector = "__renovice_state_" + std::to_string(last);
+                        E.out += ind(depth) + "local " + in.escape_selector + " = 0\n";
+                    }
                 }
             }
             E.out += ind(depth) + hdr + "\n";
@@ -279,9 +306,11 @@ private:
             }
             E.out += ind(depth) + "end\n";
             if (in.escape >= 0) {
-                E.out += ind(depth) + "if " + in.escape_selector + " == 0 then\n";
-                if (!seq(in.exit, in.escape, ctx, depth + 1, -1)) return -1;
-                E.out += ind(depth) + "end\n";
+                if (!in.escape_selector.empty()) {
+                    E.out += ind(depth) + "if " + in.escape_selector + " == 0 then\n";
+                    if (!seq(in.exit, in.escape, ctx, depth + 1, -1)) return -1;
+                    E.out += ind(depth) + "end\n";
+                }
                 return in.escape;
             }
             return after_loop(last + 1, latch, end, ctx, depth);
