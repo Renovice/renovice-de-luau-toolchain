@@ -601,7 +601,12 @@ struct Emitter {
             if (defs.count(lhs_reg)) lhs_def = pc;
             if (defs.count(rhs_reg)) rhs_def = pc;
         }
-        return lhs_def >= 0 && rhs_def >= 0 && rhs_def < lhs_def;
+        if (lhs_def < 0 || rhs_def < 0 || rhs_def >= lhs_def) return false;
+        // Pure constant loads (LOADNIL/LOADB/LOADN/LOADK/LOADKX) have no observable
+        // evaluation order relative to rhs; only swap when lhs itself is non-constant.
+        const uint8_t lop = ip->code[(size_t)lhs_def].op;
+        if (lop == 0x05 || lop == 0x06 || lop == 0x07 || lop == 0x08 || lop == 0x3b) return false;
+        return true;
     }
 
     // A single branch test, in the sense "the branch is TAKEN when this is true".

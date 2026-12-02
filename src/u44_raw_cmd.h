@@ -357,7 +357,7 @@ static int cmd_decompile_mod_u44(int argc, char** argv) {
                         if (!mix.empty()) {
                             const ScFoldScore m = sc_fold_score(argv[2], mix_src,
                                                                 std::string(stem) + ".mix.lua_B");
-                            if (qualifies(m) && m.cfg > best_cfg) { source = mix; chosen = "mix"; chosen_env = "RENOVICE_SC_EXPR_FOLD_LEVELS=" + spec; best_cfg = m.cfg; }
+                            if (qualifies(m) && (m.cfg > best_cfg || (m.cfg == best_cfg && std::string(chosen) == "fold" && m.df >= f.df))) { source = mix; chosen = "mix"; chosen_env = "RENOVICE_SC_EXPR_FOLD_LEVELS=" + spec; best_cfg = m.cfg; }
                             if (std::getenv("RENOVICE_SC_EXPR_FOLD_TRACE"))
                                 std::fprintf(stderr, "SC_EXPR_FOLD_SELECT mix cfg %ld\n", m.cfg);
                         }
