@@ -6399,12 +6399,15 @@ inexact_selector_fallback:
                                         || !inreg.count(target) || st_of(target) != target
                                         || state_part.count(target)) continue;
                                     const st::Node& arm = g->n[target];
+                                    const int arm_next = arm.succ_true >= 0 ? arm.succ_true : arm.succ_false;
                                     if (arm.first < 0 || arm.last <= arm.first || arm.preds.size() != 1
                                         || !ec.domain.count(*arm.preds.begin())
                                         || ip->code[arm.last].name != "JUMP"
-                                        || (arm.succ_true >= 0 ? arm.succ_true : arm.succ_false) != default_exit)
+                                        || arm_next < 0 || !inreg.count(arm_next) || arm_next == target)
                                         continue;
-                                    ec.private_arms.emplace(target, default_exit);
+                                    if (arm_next != default_exit && std::getenv("RENOVICE_NO_PROPER_BREAK_ARM_ANY_JOIN"))
+                                        continue;
+                                    ec.private_arms.emplace(target, arm_next);
                                 }
                             }
                             std::string hdr;
@@ -6447,9 +6450,18 @@ inexact_selector_fallback:
                             if (default_exit >= 0)
                                 out += ind(d2) + "if " + ec.selector + " == -1 then " + ec.selector
                                      + " = " + std::to_string(default_exit) + " end\n";
-                            bool first_exit = true;
+                            std::set<int> dispatch_exits;
                             for (int t : ex) {
-                                if (emitted_arms.count(t)) continue;
+                                if (emitted_arms.count(t)) {
+                                    auto pa = ec.private_arms.find(t);
+                                    if (pa != ec.private_arms.end() && pa->second >= 0)
+                                        dispatch_exits.insert(pa->second);
+                                    continue;
+                                }
+                                dispatch_exits.insert(t);
+                            }
+                            bool first_exit = true;
+                            for (int t : dispatch_exits) {
                                 out += ind(d2) + std::string(first_exit ? "if " : "elseif ")
                                      + ec.selector + " == " + std::to_string(t) + " then\n";
                                 int state_target = st_of(t);
