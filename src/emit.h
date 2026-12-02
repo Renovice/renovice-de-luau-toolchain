@@ -5706,7 +5706,9 @@ inexact_selector_fallback:
                 // the same promotion rules, so a nested loop can still be one whole state. Loop
                 // kinds are never split. RENOVICE_NO_PROPER_NESTED_LOOP_PARTS restores dissolution.
                 static const bool nested_loop_parts = !std::getenv("RENOVICE_NO_PROPER_NESTED_LOOP_PARTS");
+                const bool descend_dissolved_loops = !std::getenv("RENOVICE_NO_PROPER_DISSOLVED_LOOP_CHILDREN");
                 std::vector<int> whole_candidates(r.parts.begin(), r.parts.end());
+                std::set<int> whole_queued(r.parts.begin(), r.parts.end());
                 for (size_t candidate_index = 0; candidate_index < whole_candidates.size(); ++candidate_index) {
                     const int p = whole_candidates[candidate_index];
                     if (A->regions[p].kind == sa::RK::Basic) continue;
@@ -5727,16 +5729,17 @@ inexact_selector_fallback:
                     if (!cyc) continue;                    // acyclic: flattening is already correct
                     // Runs on every exit from this iteration (each `continue` below included).
                     struct OfferNestedLoopChildren {
-                        bool enabled; int part; const std::set<int>& kept;
-                        std::vector<int>& queue; const sa::Analyzer* analyzer;
+                        bool enabled; bool descend_loops; int part; const std::set<int>& kept;
+                        std::vector<int>& queue; std::set<int>& queued; const sa::Analyzer* analyzer;
                         ~OfferNestedLoopChildren() {
                             if (!enabled || kept.count(part)) return;
                             const sa::RK kind = analyzer->regions[part].kind;
-                            if (kind == sa::RK::NaturalLoop || kind == sa::RK::While
-                                || kind == sa::RK::SelfLoop || kind == sa::RK::Basic) return;
-                            for (int child : analyzer->regions[part].parts) queue.push_back(child);
+                            if (kind == sa::RK::SelfLoop || kind == sa::RK::Basic) return;
+                            if (!descend_loops && (kind == sa::RK::NaturalLoop || kind == sa::RK::While)) return;
+                            for (int child : analyzer->regions[part].parts)
+                                if (queued.insert(child).second) queue.push_back(child);
                         }
-                    } offer_nested{nested_loop_parts, p, whole, whole_candidates, A};
+                    } offer_nested{nested_loop_parts, descend_dissolved_loops, p, whole, whole_candidates, whole_queued, A};
                     // An offered descendant is itself promoted only when it IS a loop; composite
                     // descendants (IfThenElse over a multi-exit loop, ...) are only searched further.
                     if (candidate_index >= r.parts.size()) {
