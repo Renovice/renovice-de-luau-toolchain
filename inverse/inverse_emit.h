@@ -332,7 +332,7 @@ private:
                     bool dead_flag_test = false;
                     if (cand_esc < n) {
                         const ir::IInsn& xt = I(cand_esc);
-                        if ((xt.name == "JUMPIF" || xt.name == "JUMPIFNOT" || xt.name == "JUMPXEQKB")
+                        if (xt.name == "JUMPXEQKB"
                             && xt.A == R && !live_at(cand_esc + 1, R) && !live_at(xt.target, R))
                             dead_flag_test = true;
                     }
