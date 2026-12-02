@@ -738,13 +738,29 @@ private:
             st::Node& c = mg.n[(size_t)nodes[(size_t)i]];
             const ir::IInsn& tt = I(c.last);
             int f0 = c.first;
-            if (tt.name != "JUMPIF" && tt.name != "JUMPIFNOT" && I(f0).name == "LOADB" && I(f0).A == R && I(f0).C == 0) {
+            // A merged condition node (chain or branch_predicate) has its first test
+            // before c.last; any leading setup [f0, first_test - 1] belongs to that
+            // first test, not c.last, and would otherwise be dropped when cond_value_stmt
+            // folds the node without calling emit_block.
+            int first_test = c.last;
+            for (int t : c.chain)
+                if (t >= c.first && t < first_test) first_test = t;
+            std::function<void(const st::PredicatePtr&)> min_pred_test = [&](const st::PredicatePtr& p) {
+                if (!p) return;
+                if (p->kind == st::Predicate::Test && p->test_insn >= c.first && p->test_insn < first_test)
+                    first_test = p->test_insn;
+                min_pred_test(p->left);
+                min_pred_test(p->right);
+            };
+            min_pred_test(c.branch_predicate);
+            if (first_test == c.last && tt.name != "JUMPIF" && tt.name != "JUMPIFNOT"
+                && I(f0).name == "LOADB" && I(f0).A == R && I(f0).C == 0) {
                 cmpB[(size_t)i] = I(f0).B ? 1 : 0;
                 ++f0;
             }
-            if (c.last > f0 && !c.chain_expr_setup.count(c.last)) {
-                c.chain_expr_setup[c.last] = {f0, c.last - 1};
-                injected.push_back({nodes[(size_t)i], c.last});
+            if (first_test > f0 && !c.chain_expr_setup.count(first_test)) {
+                c.chain_expr_setup[first_test] = {f0, first_test - 1};
+                injected.push_back({nodes[(size_t)i], first_test});
             }
         }
         if (t0_cmp) cmpB[0] = leaf0 == "true" ? 1 : 0;
