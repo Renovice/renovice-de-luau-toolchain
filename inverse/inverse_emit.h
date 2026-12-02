@@ -267,7 +267,14 @@ private:
                 bool hoist_const_escape = false;
                 if (cand_esc == latch + 2 && one_const && !std::getenv("RENOVICE_NO_INVERSE_HOIST_EXHAUSTION_CONST")) {
                     const int R = ex0.A;
-                    bool safe_hoist = !live_at(last + 1, R);
+                    bool dead_flag_test = false;
+                    if (cand_esc < n) {
+                        const ir::IInsn& xt = I(cand_esc);
+                        if ((xt.name == "JUMPIF" || xt.name == "JUMPIFNOT" || xt.name == "JUMPXEQKB")
+                            && xt.A == R && !live_at(cand_esc + 1, R) && !live_at(xt.target, R))
+                            dead_flag_test = true;
+                    }
+                    bool safe_hoist = dead_flag_test && !live_at(last + 1, R);
                     for (int q = last + 1; q < latch && safe_hoist; ++q) {
                         std::set<int> u, d;
                         if (!lv::register_effects(ip, I(q), u, d)) { safe_hoist = false; break; }
@@ -1115,14 +1122,16 @@ private:
                         EmitCtx sub;
                         sub.escape = T;
                         sub.escape_selector = sel;
+                        sub.exit = Ee;
                         const int f2 = Ee == end ? fol : Ee;
-                        E.out += ind(depth) + "local " + sel + " = 1\n";
+                        E.out += ind(depth) + "local " + sel + " = 0\n";
                         E.out += ind(depth) + "if " + cond_S + " then\n";
                         E.out += ind(depth + 1) + "repeat\n";
                         if (!seq(S, T, sub, depth + 2, -1, T)) return -1;
-                        E.out += ind(depth + 2) + sel + " = 0\n";
                         E.out += ind(depth + 2) + "break\n";
                         E.out += ind(depth + 1) + "until true\n";
+                        E.out += ind(depth) + "else\n";
+                        E.out += ind(depth + 1) + sel + " = 1\n";
                         E.out += ind(depth) + "end\n";
                         E.out += ind(depth) + "if " + sel + " == 1 then\n";
                         if (!seq(T, Ee, ctx, depth + 1, -1, f2)) return -1;
