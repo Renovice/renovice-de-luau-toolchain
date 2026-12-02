@@ -97,7 +97,8 @@ private:
     std::string ind(int d) const { return std::string((size_t)d * 2, ' '); }
 
     // statements covering exactly [pc, end)
-    bool seq(int pc, int end, const EmitCtx& ctx, int depth, int no_loop_at, int fol = -1) {
+    bool seq(int pc, int end, const EmitCtx& ctx, int depth, int no_loop_at, int fol = -1,
+             std::map<int, int>* pending_locals = nullptr) {
         while (pc < end) {
             const int b = node_at[(size_t)pc];
             if (b < 0) {
@@ -110,6 +111,27 @@ private:
                 if (reachable_inside) return fail("MID_NODE", pc);
                 pc = q;
                 continue;
+            }
+            if (pending_locals && !pending_locals->empty()) {
+                const st::Node& nd = g.n[(size_t)b];
+                const bool is_exit_guard = nd.is_branch && !uncond(I(nd.last))
+                    && nd.succ_true >= 0 && nd.succ_false >= 0
+                    && (leaves_loop(g.n[(size_t)nd.succ_true].first, ctx)
+                        || leaves_loop(g.n[(size_t)nd.succ_false].first, ctx));
+                std::vector<int> emit_now;
+                for (const auto& kv : *pending_locals) {
+                    if (!is_exit_guard || nd.last >= kv.second)
+                        emit_now.push_back(kv.first);
+                }
+                if (!emit_now.empty()) {
+                    E.out += ind(depth) + "local ";
+                    for (size_t idx = 0; idx < emit_now.size(); ++idx) {
+                        if (idx) E.out += ", ";
+                        E.out += E.R(emit_now[idx]);
+                        pending_locals->erase(emit_now[idx]);
+                    }
+                    E.out += "\n";
+                }
             }
             const int next = stmt(b, end, ctx, depth, pc == no_loop_at, fol);
             if (next < 0) return false;
@@ -172,7 +194,47 @@ private:
                 EmitCtx in; in.exit = j + 1; in.cont = first; in.latch = j;
                 if (uncond(I(j))) {
                     E.out += ind(depth) + "while true do\n";
-                    if (!seq(first, j + 1, in, depth + 1, first, first)) return -1;
+                    // Loop-scoped captured locals: a non-return CLOSEUPVALS inside the loop
+                    // closes locals declared in this loop scope. Defer their `local` declaration
+                    // past leading `while`-condition exit guards so early breaks do not emit
+                    // spurious CLOSEUPVALS, while preserving stock's per-iteration CLOSEUPVALS.
+                    std::map<int, int> scoped_first_def;
+                    if (!std::getenv("RENOVICE_NO_INVERSE_LOOP_SCOPED_CAPTURES")) {
+                        int loop_close = -1;
+                        for (int q = std::max(first, j - 4); q <= j; ++q) {
+                            if (I(q).name == "CLOSEUPVALS" && q + 1 <= j && I(q + 1).name != "RETURN") {
+                                if (loop_close < 0 || I(q).A < loop_close) loop_close = I(q).A;
+                            }
+                        }
+                        if (loop_close >= 0) {
+                            int inner_close = -1;
+                            for (int q = first; q < std::max(first, j - 4); ++q) {
+                                if (I(q).name == "CLOSEUPVALS" && q + 1 <= j && I(q + 1).name != "RETURN"
+                                    && I(q).A > loop_close) {
+                                    if (inner_close < 0 || I(q).A < inner_close) inner_close = I(q).A;
+                                }
+                            }
+                            for (int q = first; q <= j; ++q) {
+                                if (I(q).name == "CAPTURE" && I(q).A == 1 && I(q).B >= loop_close
+                                    && (inner_close < 0 || I(q).B < inner_close)) {
+                                    const int r = I(q).B;
+                                    if (!live_at(first, r) && !live_at(j + 1, r) && !scoped_first_def.count(r)) {
+                                        int fdef = q;
+                                        for (int d = first; d < q; ++d) {
+                                            std::set<int> u, df;
+                                            if (lv::register_effects(ip, I(d), u, df) && df.count(r)) {
+                                                fdef = d;
+                                                break;
+                                            }
+                                        }
+                                        scoped_first_def[r] = fdef;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (!seq(first, j + 1, in, depth + 1, first, first,
+                             scoped_first_def.empty() ? nullptr : &scoped_first_def)) return -1;
                     E.out += ind(depth) + "end\n";
                     return after_loop(first, j, end, ctx, depth);
                 }
@@ -458,7 +520,27 @@ private:
         int T; bool then_is_taken;
         if (fpc == S) { T = tpc; then_is_taken = false; }
         else if (tpc == S) { T = fpc; then_is_taken = true; }
-        else return fail("NO_FALLTHROUGH", last), -1;
+        else {
+            // Threaded relay to a loop break/continue: `CMPK_S ~="{" -> S+1; JUMP -> loop_exit`
+            // where structur threaded succ_false through the private JUMP at S.
+            if (S < end && I(S).name == "JUMP") {
+                const int relay = node_at[(size_t)S];
+                const bool private_relay = relay < 0 || (g.n[(size_t)relay].last == S
+                    && std::all_of(g.n[(size_t)relay].preds.begin(), g.n[(size_t)relay].preds.end(),
+                                   [&](int pred) { return pred == b; }));
+                if (private_relay) {
+                    if (tpc == S + 1 && fpc == I(S).target && leaves_loop(fpc, ctx)) {
+                        silent.insert(S);
+                        return jump_stmt(fpc, ctx, depth, last, E.cond_of(b, true)) ? S + 1 : -1;
+                    }
+                    if (fpc == S + 1 && tpc == I(S).target && leaves_loop(tpc, ctx)) {
+                        silent.insert(S);
+                        return jump_stmt(tpc, ctx, depth, last, E.cond_of(b, false)) ? S + 1 : -1;
+                    }
+                }
+            }
+            return fail("NO_FALLTHROUGH", last), -1;
+        }
         // the skip target T: break / continue guard, or the end of the then-block
         if (leaves_loop(T, ctx))
             return jump_stmt(T, ctx, depth, last, E.cond_of(b, then_is_taken)) ? S : -1;
@@ -575,6 +657,12 @@ private:
                             E.out += ind(depth) + "end\n";
                             const int r4 = if_rest(T, skip, sel + " == 0", end, ctx, depth, fol, sel + " ~= 0");
                             if (r4 >= 0) return r4;
+                            if (std::getenv("RENOVICE_INVERSE_TRACE"))
+                                std::fprintf(stderr, "INVERSE_OUTER_SKIP_BODY_FAIL pidx=%d S=%d T=%d skip=%d why=%s at=%d\n",
+                                             E.pidx, S, T, skip, why.c_str(), at);
+                        } else if (std::getenv("RENOVICE_INVERSE_TRACE")) {
+                            std::fprintf(stderr, "INVERSE_OUTER_SKIP_PRE_FAIL pidx=%d S=%d T=%d skip=%d why=%s at=%d\n",
+                                         E.pidx, S, T, skip, why.c_str(), at);
                         }
                     }
                 }
@@ -1075,6 +1163,45 @@ private:
         return r;
     }
 
+    // Block-scoped captured locals: if a lexical block [S, T) ends with a non-return
+    // CLOSEUPVALS (either at T-1 or at T-2 before a trailing JUMP), declare its ref-captured
+    // locals at the top of that block so Luau emits the matching CLOSEUPVALS on exit.
+    bool emit_block_scoped_captures(int S, int T, int depth) {
+        if (std::getenv("RENOVICE_NO_INVERSE_LOOP_SCOPED_CAPTURES") || T <= S) return false;
+        int blk_close = -1;
+        if (I(T - 1).name == "CLOSEUPVALS") blk_close = I(T - 1).A;
+        else if (T - 2 >= S && uncond(I(T - 1)) && I(T - 2).name == "CLOSEUPVALS") blk_close = I(T - 2).A;
+        if (blk_close < 0) return false;
+        std::set<int> blk_regs;
+        for (int q = S; q < T; ++q) {
+            if (I(q).name == "CAPTURE" && I(q).A == 1 && I(q).B >= blk_close) {
+                const int r = I(q).B;
+                if (!live_at(S, r) && !live_at(T, r)) blk_regs.insert(r);
+            }
+        }
+        if (blk_regs.empty()) return false;
+        E.out += ind(depth) + "local ";
+        bool first_r = true;
+        for (int r : blk_regs) {
+            if (!first_r) E.out += ", ";
+            first_r = false;
+            E.out += E.R(r);
+        }
+        E.out += "\n";
+        return true;
+    }
+
+    // Check if pc reaches ctx.latch or ctx.cont through CLOSEUPVALS / unconditional JUMPs.
+    bool reaches_loop_cont(int p, const EmitCtx& ctx) const {
+        for (int step = 0; step < 8 && p >= 0 && p < n; ++step) {
+            if (p == ctx.latch || p == ctx.cont) return true;
+            if (I(p).name == "CLOSEUPVALS") { ++p; continue; }
+            if (uncond(I(p))) { p = I(p).target; continue; }
+            break;
+        }
+        return false;
+    }
+
     // if-statement with then-block starting at S and skip target T
     int if_rest(int S, int T, const std::string& cond_S, int end, const EmitCtx& ctx, int depth, int fol,
                 const std::string& cond_T = std::string(), bool allow_else_dispatch = false) {
@@ -1157,8 +1284,46 @@ private:
                 silent.insert(T - 1);
                 E.out += ind(depth) + "if " + cond_S + " then\n";
                 const int f2 = Ee == end ? fol : Ee;
-                if (!seq(S, T, ctx, depth + 1, -1, f2)) return -1;
+                // When a then-block inside a loop has its own CLOSEUPVALS followed by a jump to the
+                // enclosing loop's continue/latch, a direct `continue` inside the block merges both
+                // CLOSEUPVALS into one. Wrapping in `repeat ... until true; continue` closes the
+                // block's captures on `break` first, then closes the loop's captures on `continue`.
+                bool did_split = false;
+                if (!std::getenv("RENOVICE_NO_INVERSE_LOOP_SCOPED_CAPTURES")
+                    && T - 2 >= S && I(T - 2).name == "CLOSEUPVALS" && uncond(I(T - 1))
+                    && ctx.cont >= 0 && ctx.latch >= 0 && ctx.latch < n
+                    && I(ctx.latch).name == "JUMPBACK"
+                    && reaches_loop_cont(I(T - 1).target, ctx)) {
+                    bool has_outer_break = false;
+                    for (int q = S; q < T; ++q) {
+                        const ir::IInsn& x = I(q);
+                        if (x.branch && (lands(x.target, ctx.exit) || (ctx.escape >= 0 && x.target == ctx.escape))) {
+                            has_outer_break = true;
+                            break;
+                        }
+                    }
+                    if (!has_outer_break) {
+                        const size_t cap_mark = E.out.size();
+                        E.out += ind(depth + 1) + "repeat\n";
+                        if (emit_block_scoped_captures(S, T, depth + 2)) {
+                            did_split = true;
+                        } else {
+                            E.out.resize(cap_mark);
+                        }
+                    }
+                }
+                if (did_split) {
+                    EmitCtx sub;
+                    sub.exit = ctx.latch;
+                    if (!seq(S, T, sub, depth + 2, -1, f2)) return -1;
+                    E.out += ind(depth + 1) + "until true\n";
+                    E.out += ind(depth + 1) + "continue\n";
+                } else {
+                    emit_block_scoped_captures(S, T, depth + 1);
+                    if (!seq(S, T, ctx, depth + 1, -1, f2)) return -1;
+                }
                 E.out += ind(depth) + "else\n";
+                emit_block_scoped_captures(T, Ee, depth + 1);
                 if (!seq(T, Ee, ctx, depth + 1, -1, f2)) return -1;
                 E.out += ind(depth) + "end\n";
                 return Ee;
@@ -1167,6 +1332,7 @@ private:
         const size_t mark = E.out.size();
         const std::set<int> silent_mark = silent;
         E.out += ind(depth) + "if " + cond_S + " then\n";
+        emit_block_scoped_captures(S, T, depth + 1);
         if (seq(S, T, ctx, depth + 1, -1, T == end ? fol : T)) {
             E.out += ind(depth) + "end\n";
             return T;
