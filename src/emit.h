@@ -552,10 +552,48 @@ struct Emitter {
         return R(reg);
     }
 
+    // Dead NOT immediately before a single-test truthiness branch (JUMPIF/JUMPIFNOT) at a block
+    // terminator: `v_dst = not v_src; if v_dst then ...` where v_dst is dead at block exit in
+    // stock liveness. In a __renovice_state dispatcher, emitting v_dst = not v_src keeps the
+    // function-wide local live across the dispatcher so cfg-identity N5 cannot fold the NOT.
+    // Folding the pure `not` directly into the branch condition compiles straight to JUMPIF/JUMPIFNOT.
+    bool dead_not_before_branch(const st::Node* node, int test_insn, int& src_reg) {
+        if (std::getenv("RENOVICE_NO_DEAD_NOT_BRANCH_FOLD")) return false;
+        if (!node || !g || !ip || g->n.empty()) return false;
+        if (node < g->n.data() || node >= g->n.data() + g->n.size()) return false;
+        const int blk = (int)(node - g->n.data());
+        if (test_insn < 0 || test_insn != node->last || test_insn <= node->first) return false;
+        if (test_insn >= (int)ip->code.size()) return false;
+        if (!node->chain.empty() || node->branch_predicate || node->chain_expr_setup.count(test_insn))
+            return false;
+        if (node->succ_true < 0 || node->succ_false < 0 || node->succ_true == node->succ_false)
+            return false;
+        const ir::IInsn& br = ip->code[(size_t)test_insn];
+        if (br.op != 0x4b && br.op != 0x18) return false;
+        const int neg_pc = test_insn - 1;
+        if (suppress_insns.count(neg_pc) || node->chain_setup_insns.count(neg_pc)) return false;
+        const ir::IInsn& neg = ip->code[(size_t)neg_pc];
+        if (neg.op != 0x50 || neg.A != br.A) return false;
+        if (!register_liveness_ready) {
+            register_liveness = lv::analyze(*ip, *g);
+            register_liveness_ready = true;
+        }
+        if (!register_liveness.known || !register_liveness.converged) return false;
+        if (blk < 0 || blk >= (int)register_liveness.live_out.size()) return false;
+        if (register_liveness.live_out[(size_t)blk].count(neg.A)) return false;
+        src_reg = neg.B;
+        return true;
+    }
+
     // A single branch test, in the sense "the branch is TAKEN when this is true".
     std::string one_cond(const ir::IInsn& in, const st::Node* node = nullptr,
                          int test_insn = -1) {
         auto CR = [&](int reg) { return cond_reg(node, test_insn, reg); };
+        int dead_not_src = -1;
+        if (dead_not_before_branch(node, test_insn, dead_not_src)) {
+            if (in.op == 0x4b) return "not " + CR(dead_not_src);          // JUMPIF on (not src)
+            if (in.op == 0x18) return CR(dead_not_src);                   // JUMPIFNOT on (not src)
+        }
         switch (in.op) {
             case 0x4b: return CR(in.A);                                   // JUMPIF
             case 0x18: return "not " + CR(in.A);                          // JUMPIFNOT
@@ -606,6 +644,11 @@ struct Emitter {
     std::string invert_cond(const ir::IInsn& in, const st::Node* node = nullptr,
                             int test_insn = -1) {
         auto CR = [&](int reg) { return cond_reg(node, test_insn, reg); };
+        int dead_not_src = -1;
+        if (dead_not_before_branch(node, test_insn, dead_not_src)) {
+            if (in.op == 0x4b) return CR(dead_not_src);                   // not (JUMPIF on (not src))
+            if (in.op == 0x18) return "not " + CR(dead_not_src);          // not (JUMPIFNOT on (not src))
+        }
         switch (in.op) {
             case 0x4b: return "not " + CR(in.A);                           // JUMPIF
             case 0x18: return CR(in.A);                                    // JUMPIFNOT
@@ -1581,10 +1624,13 @@ struct Emitter {
                                  pidx, set.insn, target, chain.size());
             }
         }
+        int dead_not_src = -1;
+        const int dead_not_pc = dead_not_before_branch(&n, n.last, dead_not_src) ? (n.last - 1) : -1;
         for (size_t stmt_index = 0; stmt_index < bo.stmts.size(); ++stmt_index) {
             const ex::Stmt& s = bo.stmts[stmt_index];
             if (folded_into_setupval.count(stmt_index)) continue;
             if (suppress_insns.count(s.insn) || n.chain_setup_insns.count(s.insn)) continue;
+            if (dead_not_pc >= 0 && s.insn == dead_not_pc) continue;
             // Preserve an empty table's exact allocation point without leaking its compiler-only
             // argument slot into the function-wide local declaration.  Rendering the table directly
             // as a call argument would move allocation AFTER NAMECALL/method lookup; this lexical
