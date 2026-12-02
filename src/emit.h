@@ -585,6 +585,25 @@ struct Emitter {
         return true;
     }
 
+    // When chain_expr_setup folds both operands of a two-register comparison, preserve stock
+    // evaluation order: if rhs_reg is defined strictly before lhs_reg inside the setup range,
+    // emit `rhs > lhs` / `rhs >= lhs` / `rhs == lhs` (same VM opcode & NaN/metamethod semantics,
+    // rhs evaluated before lhs).
+    bool cmp_eval_rhs_first(const st::Node* node, int test_insn, int lhs_reg, int rhs_reg) const {
+        if (std::getenv("RENOVICE_NO_CMP_EVAL_ORDER")) return false;
+        if (!node || !ip || test_insn < 0) return false;
+        auto setup = node->chain_expr_setup.find(test_insn);
+        if (setup == node->chain_expr_setup.end()) return false;
+        int lhs_def = -1, rhs_def = -1;
+        for (int pc = setup->second.first; pc <= setup->second.second && pc < (int)ip->code.size(); ++pc) {
+            std::set<int> uses, defs;
+            if (!lv::register_effects(*ip, ip->code[(size_t)pc], uses, defs)) continue;
+            if (defs.count(lhs_reg)) lhs_def = pc;
+            if (defs.count(rhs_reg)) rhs_def = pc;
+        }
+        return lhs_def >= 0 && rhs_def >= 0 && rhs_def < lhs_def;
+    }
+
     // A single branch test, in the sense "the branch is TAKEN when this is true".
     std::string one_cond(const ir::IInsn& in, const st::Node* node = nullptr,
                          int test_insn = -1) {
@@ -594,21 +613,30 @@ struct Emitter {
             if (in.op == 0x4b) return "not " + CR(dead_not_src);          // JUMPIF on (not src)
             if (in.op == 0x18) return CR(dead_not_src);                   // JUMPIFNOT on (not src)
         }
+        const bool swap_eval = (in.op == 0x37 || in.op == 0x27 || in.op == 0x21
+                                || in.op == 0x1c || in.op == 0x23 || in.op == 0x33)
+            && cmp_eval_rhs_first(node, test_insn, in.A, (int)in.aux);
         switch (in.op) {
             case 0x4b: return CR(in.A);                                   // JUMPIF
             case 0x18: return "not " + CR(in.A);                          // JUMPIFNOT
-            case 0x37: return CR(in.A) + " == " + CR((int)in.aux);        // JUMPIFEQ
-            case 0x27: return CR(in.A) + " ~= " + CR((int)in.aux);        // JUMPIFNOTEQ
-            // Lua's VM has only LT and LE: `a > b` IS `b < a`. Rendering `>`/`>=` keeps the same
-            // truth value but reverses the operand order the VM actually uses, which diverges in
-            // error text and under NaN. Emit only `<` / `<=`, in the VM's own order.
-            case 0x21: return CR(in.A) + " < "  + CR((int)in.aux);
+            case 0x37: return swap_eval ? (CR((int)in.aux) + " == " + CR(in.A))
+                                        : (CR(in.A) + " == " + CR((int)in.aux));        // JUMPIFEQ
+            case 0x27: return swap_eval ? (CR((int)in.aux) + " ~= " + CR(in.A))
+                                        : (CR(in.A) + " ~= " + CR((int)in.aux));        // JUMPIFNOTEQ
+            // Lua's VM has only LT and LE: `a > b` IS `b < a` (same VM opcode & NaN semantics,
+            // differing only in operand evaluation order). Emit `<` / `<=` by default, or `>` / `>=`
+            // when chain_expr_setup proves rhs was evaluated before lhs.
+            case 0x21: return swap_eval ? (CR((int)in.aux) + " > "  + CR(in.A))
+                                        : (CR(in.A) + " < "  + CR((int)in.aux));
             case 0x1c: return std::getenv("RENOVICE_EXACT_ORDERED_PREDICATES")
-                ? "not (" + CR(in.A) + " < " + CR((int)in.aux) + ")"
+                ? (swap_eval ? ("not (" + CR((int)in.aux) + " > " + CR(in.A) + ")")
+                             : ("not (" + CR(in.A) + " < " + CR((int)in.aux) + ")"))
                 : CR((int)in.aux) + " <= " + CR(in.A);
-            case 0x23: return CR(in.A) + " <= " + CR((int)in.aux);
+            case 0x23: return swap_eval ? (CR((int)in.aux) + " >= " + CR(in.A))
+                                        : (CR(in.A) + " <= " + CR((int)in.aux));
             case 0x33: return std::getenv("RENOVICE_EXACT_ORDERED_PREDICATES")
-                ? "not (" + CR(in.A) + " <= " + CR((int)in.aux) + ")"
+                ? (swap_eval ? ("not (" + CR((int)in.aux) + " >= " + CR(in.A) + ")")
+                             : ("not (" + CR(in.A) + " <= " + CR((int)in.aux) + ")"))
                 : CR((int)in.aux) + " < " + CR(in.A);
             // JUMPXEQKNIL aux bit31 is the NOT flag: SET means "branch when NOT equal to nil".
             case 0x3a: return CR(in.A) + ((in.aux & 0x80000000u) ? " ~= nil" : " == nil");
@@ -649,19 +677,28 @@ struct Emitter {
             if (in.op == 0x4b) return CR(dead_not_src);                   // not (JUMPIF on (not src))
             if (in.op == 0x18) return "not " + CR(dead_not_src);          // not (JUMPIFNOT on (not src))
         }
+        const bool swap_eval = (in.op == 0x37 || in.op == 0x27 || in.op == 0x21
+                                || in.op == 0x1c || in.op == 0x23 || in.op == 0x33)
+            && cmp_eval_rhs_first(node, test_insn, in.A, (int)in.aux);
         switch (in.op) {
             case 0x4b: return "not " + CR(in.A);                           // JUMPIF
             case 0x18: return CR(in.A);                                    // JUMPIFNOT
-            case 0x37: return CR(in.A) + " ~= " + CR((int)in.aux);
-            case 0x27: return CR(in.A) + " == " + CR((int)in.aux);
+            case 0x37: return swap_eval ? (CR((int)in.aux) + " ~= " + CR(in.A))
+                                        : (CR(in.A) + " ~= " + CR((int)in.aux));
+            case 0x27: return swap_eval ? (CR((int)in.aux) + " == " + CR(in.A))
+                                        : (CR(in.A) + " == " + CR((int)in.aux));
             case 0x21: return std::getenv("RENOVICE_EXACT_ORDERED_PREDICATES")
-                ? "not (" + CR(in.A) + " < " + CR((int)in.aux) + ")"
+                ? (swap_eval ? ("not (" + CR((int)in.aux) + " > " + CR(in.A) + ")")
+                             : ("not (" + CR(in.A) + " < " + CR((int)in.aux) + ")"))
                 : CR((int)in.aux) + " <= " + CR(in.A);
-            case 0x1c: return CR(in.A) + " < "  + CR((int)in.aux);
+            case 0x1c: return swap_eval ? (CR((int)in.aux) + " > "  + CR(in.A))
+                                        : (CR(in.A) + " < "  + CR((int)in.aux));
             case 0x23: return std::getenv("RENOVICE_EXACT_ORDERED_PREDICATES")
-                ? "not (" + CR(in.A) + " <= " + CR((int)in.aux) + ")"
+                ? (swap_eval ? ("not (" + CR((int)in.aux) + " >= " + CR(in.A) + ")")
+                             : ("not (" + CR(in.A) + " <= " + CR((int)in.aux) + ")"))
                 : CR((int)in.aux) + " < " + CR(in.A);
-            case 0x33: return CR(in.A) + " <= " + CR((int)in.aux);
+            case 0x33: return swap_eval ? (CR((int)in.aux) + " >= " + CR(in.A))
+                                        : (CR(in.A) + " <= " + CR((int)in.aux));
             case 0x3a: return CR(in.A) + ((in.aux & 0x80000000u) ? " == nil" : " ~= nil");
             case 0x34: return CR(in.A) + ((in.aux & 0x80000000u) ? " == " : " ~= ")
                               + ((in.aux & 1) ? "true" : "false");
