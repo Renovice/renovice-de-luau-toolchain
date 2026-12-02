@@ -506,6 +506,54 @@ private:
             const int r2 = chain_if(nodes, end, ctx, depth, fol);
             if (r2 >= 0) return r2;
         }
+        // SHORT-CIRCUIT OUTER-SKIP GUARD: `if A or B then body end` where `B` is a
+        // multi-statement / materialized-boolean prelude `[S, T)` whose failure exits
+        // jump past `T` to `skip` (`T < skip <= end`), while `A` jumps directly to `T`.
+        // Lower via a dispatch-only `__renovice_state_*` local inside `repeat ... until true`
+        // so `B` runs once without duplicating calls and `if_rest(T, skip, ...)` owns the body.
+        if (!std::getenv("RENOVICE_NO_INVERSE_OUTER_SKIP_GUARD") && S < T && T < end) {
+            const ir::IInsn& tail = I(T - 1);
+            int skip = tail.target;
+            auto at_end = [&](int t) { return lands(t, end) || (fol >= 0 && lands(t, fol)); };
+            if (tail.branch && !uncond(tail) && tail.name.rfind("FOR", 0) != 0 && tail.name != "LOADB") {
+                if (skip > end && at_end(skip)) skip = end;
+                if (skip > T && skip <= end) {
+                    bool shadows_loop = false;
+                    for (int q = S; q < T; ++q) {
+                        const ir::IInsn& x = I(q);
+                        if (x.branch && leaves_loop(x.target, ctx)) { shadows_loop = true; break; }
+                    }
+                    if (!shadows_loop) {
+                        E.out.resize(mark);
+                        silent = silent_mark;
+                        const std::string sel = "__renovice_state_" + std::to_string(last);
+                        EmitCtx sub;
+                        sub.escape = skip;
+                        sub.escape_selector = sel;
+                        E.out += ind(depth) + "local " + sel + " = 0\n";
+                        E.out += ind(depth) + "if " + E.cond_of(b, !then_is_taken) + " then\n";
+                        E.out += ind(depth + 1) + "repeat\n";
+                        if (seq(S, T, sub, depth + 2, -1, T)) {
+                            E.out += ind(depth + 2) + "break\n";
+                            E.out += ind(depth + 1) + "until true\n";
+                            E.out += ind(depth) + "end\n";
+                            const int r4 = if_rest(T, skip, sel + " == 0", end, ctx, depth, fol, sel + " ~= 0");
+                            if (r4 >= 0) return r4;
+                        }
+                    }
+                }
+            }
+        }
+        // ELSE-ENTRY DISPATCH: `if A and (complex_guards_with_loops) then body else else_body end`
+        // where chain_if could not fold the guards into one expression because of embedded loops/statements,
+        // and failed guards inside [S, T - 1) jump directly to the else block at T.
+        if (!std::getenv("RENOVICE_NO_INVERSE_ELSE_ENTRY_DISPATCH") && why0 == "ELSE_ENTRY") {
+            E.out.resize(mark);
+            silent = silent_mark;
+            const int r5 = if_rest(S, T, E.cond_of(b, !then_is_taken), end, ctx, depth, fol,
+                                   E.cond_of(b, then_is_taken), true);
+            if (r5 >= 0) return r5;
+        }
         E.out.resize(mark);
         silent = silent_mark;
         why = why0; at = at0;
@@ -993,7 +1041,7 @@ private:
 
     // if-statement with then-block starting at S and skip target T
     int if_rest(int S, int T, const std::string& cond_S, int end, const EmitCtx& ctx, int depth, int fol,
-                const std::string& cond_T = std::string()) {
+                const std::string& cond_T = std::string(), bool allow_else_dispatch = false) {
         // where control goes after this sequence: a skip may be threaded straight there
         auto at_end = [&](int t) { return lands(t, end) || (fol >= 0 && lands(t, fol)); };
         if (T > end && at_end(T)) T = end;
@@ -1013,12 +1061,44 @@ private:
             if (skip && Ee > T && Ee <= end && T - 1 != ctx.latch
                 && !leaves_loop(j.target, ctx)) {
                 // A failed guard inside the first arm must enter the second
-                // arm. The surrounding statement can retry as a condition chain.
+                // arm. The surrounding statement can retry as a condition chain,
+                // or (when chain_if fails) lower via a dispatch local.
                 if (std::getenv("RENOVICE_INVERSE_RESPECT_ELSE_ENTRY") && j.name == "JUMP") {
+                    int else_entry_pc = -1;
                     for (int q = S; q < T - 1; ++q) {
                         const ir::IInsn& test = I(q);
-                        if (test.branch && !uncond(test) && test.target == T)
-                            return fail("ELSE_ENTRY", q), -1;
+                        if (test.branch && !uncond(test) && test.target == T) {
+                            else_entry_pc = q;
+                            break;
+                        }
+                    }
+                    if (else_entry_pc >= 0) {
+                        if (!allow_else_dispatch)
+                            return fail("ELSE_ENTRY", else_entry_pc), -1;
+                        bool shadows_loop = false;
+                        for (int q = S; q < T - 1; ++q) {
+                            const ir::IInsn& x = I(q);
+                            if (x.branch && leaves_loop(x.target, ctx)) { shadows_loop = true; break; }
+                        }
+                        if (shadows_loop) return fail("ELSE_ENTRY", else_entry_pc), -1;
+                        silent.insert(T - 1);
+                        const std::string sel = "__renovice_state_" + std::to_string(S - 1);
+                        EmitCtx sub;
+                        sub.escape = T;
+                        sub.escape_selector = sel;
+                        const int f2 = Ee == end ? fol : Ee;
+                        E.out += ind(depth) + "local " + sel + " = 1\n";
+                        E.out += ind(depth) + "if " + cond_S + " then\n";
+                        E.out += ind(depth + 1) + "repeat\n";
+                        if (!seq(S, T, sub, depth + 2, -1, T)) return -1;
+                        E.out += ind(depth + 2) + sel + " = 0\n";
+                        E.out += ind(depth + 2) + "break\n";
+                        E.out += ind(depth + 1) + "until true\n";
+                        E.out += ind(depth) + "end\n";
+                        E.out += ind(depth) + "if " + sel + " == 1 then\n";
+                        if (!seq(T, Ee, ctx, depth + 1, -1, f2)) return -1;
+                        E.out += ind(depth) + "end\n";
+                        return Ee;
                     }
                 }
                 // COMPARISON VALUE (`x = a < b`): both arms are one LOADB into the same register.
