@@ -2998,6 +2998,45 @@ static void install_certified_decompiler_defaults() {
 }
 
 int main(int argc, char** argv) {
+    // Promoted 99.5% (5,455/5,481) decompiler defaults (27 flags); see RESEARCH/DECOMPILER_994_INTEGRATION_2026-12-02.md.
+    // The RENOVICE_PROMOTED_DEFAULTS marker ensures child processes spawned by the candidate selector
+    // inherit flags cleared via _putenv("X="). Setting RENOVICE_PROMOTED_DEFAULTS=0 restores legacy off-by-default
+    // behavior for measurement comparisons only.
+    if (!std::getenv("RENOVICE_PROMOTED_DEFAULTS")) {
+        static const char* const kPromotedDefaultFlags[] = {
+            "RENOVICE_INLINE_CTOR",
+            "RENOVICE_INLINE_CTOR_COMPACT",
+            "RENOVICE_CTOR_COMPILER_RULES",
+            "RENOVICE_INVERSE_GUARD_PRELUDE",
+            "RENOVICE_INVERSE_LOOP_EXIT_RELAY",
+            "RENOVICE_TRY_RELAY_IF",
+            "RENOVICE_INVERSE_EXHAUSTION_BOOL",
+            "RENOVICE_INVERSE_COMPARE_TAIL",
+            "RENOVICE_INVERSE_RESPECT_ELSE_ENTRY",
+            "RENOVICE_INLINE_PROPER_BREAK_ARM",
+            "RENOVICE_CALL_FALSE_TAIL_LOCAL",
+            "RENOVICE_CALL_REGISTER_TAIL_LOCAL",
+            "RENOVICE_CTOR_WIDE_RHS",
+            "RENOVICE_CTOR_NESTED_JOIN",
+            "RENOVICE_INLINE_RENDERED_BINDING",
+            "RENOVICE_DIRECT_FASTCALL2K",
+            "RENOVICE_DYNAMIC_GLOBAL_ALIAS",
+            "RENOVICE_DYNAMIC_GLOBAL_UNWRITTEN",
+            "RENOVICE_KEEP_EMPTY_COMPARE_BRANCH",
+            "RENOVICE_TRY_INLINE_RETURN_GUARD",
+            "RENOVICE_CAPTURE_DIAMOND",
+            "RENOVICE_CFG_VALUE_CHAIN",
+            "RENOVICE_INVERSE_DEAD_TAIL_FALLTHROUGH",
+            "RENOVICE_INVERSE_KEEP_COMPARISON_VALUES",
+            "RENOVICE_INVERSE_SHARED_RETURN_GUARD",
+            "RENOVICE_SPLIT_REF_CAPTURE_DECL",
+            "RENOVICE_TRY_INVERSE_UNFOLD_BAD",
+        };
+        for (const char* name : kPromotedDefaultFlags) {
+            if (!std::getenv(name)) _putenv_s(name, "1");
+        }
+        _putenv_s("RENOVICE_PROMOTED_DEFAULTS", "1");
+    }
     install_certified_decompiler_defaults();
     std::string mode = (argc >= 2) ? argv[1] : "";
     if (mode == "recompile-u44" && argc >= 4) {

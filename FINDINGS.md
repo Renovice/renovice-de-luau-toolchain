@@ -6731,3 +6731,13 @@ Finding: True, for three reasons:
 3. The "better" rule needed a STRICTLY higher CFG count. Stalker: pass 0 lifted CFG with strings unchanged and blocked a later render with the same CFG and the strings and keys restored. Now: no count may drop, and any count may rise (RENOVICE_INVERSE_SELECT_CFG_ONLY restores the old rule).
 Evidence: tier 2 (all_1113j): FIXED 3, BROKEN 0 (4 targets now pass CFG). CFG-ID 5,399 / 5,481 (98.5%), CONST-ID 5,479, dataflow 5,403. Fixtures 206/206, 177/177.
 Next Step: 65 still-failing prototypes render cleanly in the walker without any inline region yet still differ: survey their CFG_DIFF classes.
+
+## 2026-12-02 - Decompiler 99.5% integration onto main (27 promoted default flags)
+
+Hypothesis: importing `decompiler-86-v1` (which builds byte-identical to `derecomp.tail-value-ownership.exe`, `e9110aec...`) onto `4f5a319` and promoting its 27 opt-in `RENOVICE_*` flags to process-entry defaults reproduces 5,455 / 5,481 first-pass stock-identity with a clean environment and zero regressions.
+Finding: True (after rejecting an intermediate 21-flag profile at 5,447 / 5,481 where `Lotus_Scripts_Stalker.lua_B` regressed because it depended on the newer flags).
+- Promoted all 27 flags in `src/main.cpp` guarded by `RENOVICE_PROMOTED_DEFAULTS` so candidate-selector child processes inherit cleared flags; `RENOVICE_PROMOTED_DEFAULTS=0` restores legacy off-by-default behavior for measurement only.
+- Built `bin/derecomp.exe` (`59732862...`, 0 warnings, all built-in selftests PASS). Fixtures (clean env): CFG 206/206, dataflow 177/177, input profile 16/16, proto shape 70/70.
+- Full corpus (`work/temp/update-check/stock-14f3d67d0e73d7ea`, `--first-pass-only --dataflow`, gate exe `494781ef...`): decompile/recompile/deterministic/CONST-ID 5,481/5,481; CFG-ID 5,455/5,481 (99.53%, 83,632/83,666 protos equal); dataflow 5,455/5,481; 0 regressions vs `tail-value-ownership-full`; 26 modules remain.
+Evidence: `RESEARCH/DECOMPILER_994_INTEGRATION_2026-12-02.md`, `work/diagnostics/decompiler-integrate-2026-12-02/run27/results-u44.json`, `stock-comparison-27.json`.
+Next Step: close the remaining 26 failing modules (34 prototypes; led by 12 FORGPREP-mismatch modules).
