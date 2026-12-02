@@ -1003,6 +1003,62 @@ struct Emitter {
     // test, and an unconditional terminator (JUMP 0x40 / JUMPBACK 0x25) or a plain CALL 0x54 ending a
     // block has none either — asking cond_of for one yields "unrenderable condition op". Every caller
     // must check this FIRST rather than assuming the region shape implies a test.
+    struct DispatchValueChain {
+        int copy_pc = -1;
+        int dest = -1;
+        int join = -1;
+        bool disjunction = false;
+        std::vector<int> members, sources;
+    };
+
+    template<class Allowed>
+    bool dispatch_value_chain(int head, const Allowed& allowed, bool allow_prefix,
+                              DispatchValueChain& chain) const {
+        const st::Node& node = g->n[head];
+        if (!renderable_cond(head) || node.first < 0 || node.last <= node.first)
+            return false;
+        const int join = node.succ_true;
+        const auto& test = ip->code[node.last];
+        if (join <= head || !allowed(join) || (test.name != "JUMPIF" && test.name != "JUMPIFNOT"))
+            return false;
+        chain.copy_pc = allow_prefix ? node.last - 1 : node.first;
+        chain.dest = ip->code[chain.copy_pc].A;
+        chain.join = join;
+        chain.disjunction = test.name == "JUMPIF";
+        int previous = -1;
+        for (int cur = head; cur >= 0 && cur < join; ) {
+            if (!allowed(cur)) return false;
+            const st::Node& part = g->n[cur];
+            if (part.first < 0 || part.is_return
+                || (previous >= 0 && part.preds != std::vector<int>{previous})) return false;
+            const int copy_pc = cur == head ? chain.copy_pc : part.first;
+            const auto& copy = ip->code[copy_pc];
+            if (copy.name != "MOVE" || copy.A != chain.dest || copy.B == chain.dest) return false;
+            chain.members.push_back(cur);
+            chain.sources.push_back(copy.B);
+            if (part.first == part.last) {
+                const int next = part.succ_true >= 0 ? part.succ_true : part.succ_false;
+                return !part.is_branch && next == join && chain.sources.size() >= 3;
+            }
+            const auto& branch = ip->code[part.last];
+            if (part.last != copy_pc + 1 || branch.name != test.name || branch.A != chain.dest
+                || part.succ_true != join || part.succ_false <= cur) return false;
+            previous = cur;
+            cur = part.succ_false;
+        }
+        return false;
+    }
+
+    void emit_dispatch_value(const DispatchValueChain& chain, int depth) {
+        const char* conjunction = chain.disjunction ? " or " : " and ";
+        out += ind(depth) + R(chain.dest) + " = (" + R(chain.sources.front());
+        for (size_t q = 1; q < chain.sources.size(); ++q)
+            out += conjunction + R(chain.sources[q]);
+        out += ")\n";
+        maxreg = std::max(maxreg, std::max(chain.dest,
+            *std::max_element(chain.sources.begin(), chain.sources.end())));
+    }
+
     bool renderable_cond(int blk) const {
         if (blk < 0 || blk >= (int)g->n.size()) return false;
         return g->n[blk].is_branch && !is_for_latch(blk);
@@ -1622,8 +1678,27 @@ struct Emitter {
                 // otherwise the one-statement spelling would evaluate them in another order.
                 std::map<const ex::Expr*, int> origin;
                 for (size_t k : chain) {
+                    const int pc = bo.stmts[k].insn;
                     ex::EP folded_value = substitute(bo.stmts[k].rhs);
-                    origin[folded_value.get()] = bo.stmts[k].insn;
+                    // The compiler loads these two builtin imports in the FASTCALL2
+                    // fallback, after the arguments. Folding can move their spelling
+                    // ahead of the arguments while preserving that compiled order.
+                    bool fastcall_callee = false;
+                    if (std::getenv("RENOVICE_SETUPVAL_FASTCALL_IMPORT_ORDER")
+                        && pc > n.first && pc < n.last) {
+                        const auto& import = ip->code[pc];
+                        const auto& hint = ip->code[pc - 1];
+                        const auto& call = ip->code[pc + 1];
+                        const bool known_builtin =
+                            (hint.A == 18 && import.note == "math.max")
+                            || (hint.A == 19 && import.note == "math.min");
+                        fastcall_callee = import.name == "GETIMPORT"
+                            && hint.name == "FASTCALL2" && known_builtin
+                            && hint.off + 4 + 4 * (size_t)hint.C == call.off
+                            && call.name == "CALL" && call.A == import.A
+                            && call.B == 3 && call.C == 2;
+                    }
+                    if (!fastcall_callee) origin[folded_value.get()] = pc;
                     value[bo.stmts[k].lhs->reg] = folded_value;
                 }
                 ex::EP folded_rhs = substitute(set.rhs);
@@ -1655,7 +1730,7 @@ struct Emitter {
                 walk(folded_rhs);
                 for (size_t q = 1; q < order.size(); ++q)
                     if (order[q] <= order[q - 1]) order_known = false;
-                if (!order_known || order.size() != chain.size()) {
+                if (!order_known || order.size() != origin.size()) {
                     value.clear();
                     continue;
                 }
@@ -6412,6 +6487,28 @@ inexact_selector_fallback:
                         }
                         out += ind(guard_depth) + "end\n";
                         return;
+                    }
+                    if (std::getenv("RENOVICE_PROPER_VALUE_CHAIN") && escape_stack.empty()) {
+                        const auto allowed = [&](int block) {
+                            return (block != initial_state || block == b2) && state_set.count(block)
+                                && !state_part.count(block) && !cyclic_scc.count(block)
+                                && !moved_break_arms.count(block);
+                        };
+                        DispatchValueChain chain;
+                        if (dispatch_value_chain(b2, allowed, true, chain)) {
+                            // The entry can compute the operands. Preserve its prefix and
+                            // replace just its terminal copy and the private copy states.
+                            const bool added = suppress_insns.insert(chain.copy_pc).second;
+                            dispatcher_owns_branch = true;
+                            emit_block(b2, d2);
+                            dispatcher_owns_branch = false;
+                            if (added) suppress_insns.erase(chain.copy_pc);
+                            emit_dispatch_value(chain, d2);
+                            out += ind(d2) + pv + " = " + std::to_string(chain.join) + "\n";
+                            out += ind(guard_depth) + "end\n";
+                            moved_break_arms.insert(chain.members.begin() + 1, chain.members.end());
+                            return;
+                        }
                     }
                     if (std::getenv("RENOVICE_CAPTURE_DIAMOND") && escape_stack.empty()
                         && !cyclic_scc.count(b2) && renderable_cond(b2)) {
@@ -17111,6 +17208,7 @@ inexact_selector_fallback:
         std::set<int> source_for_preps;
         std::set<int> overlapping_for_prep_whiles;
         std::set<int> interior_exit_whiles;
+        std::set<int> endless_interior_whiles;
         bool has_source_for = false, has_source_while = false;
         for (const st::Loop& loop : authoritative_loops) {
             has_source_for = has_source_for || loop.kind == st::Loop::ForNum
@@ -17215,10 +17313,24 @@ inexact_selector_fallback:
                         if (successor >= 0 && !loop.body.count(successor))
                             exits.insert(successor);
                 }
-                if (exits.size() != 1) return reject_setup("INTERIOR_WHILE_EXIT_COUNT");
+                // Limit the new renderer to a closed outer while that contains an
+                // authoritative inner while. Simple endless loops and for-only
+                // nesting retain their existing renderers and legacy opt-outs.
+                const bool proven_endless = exits.empty()
+                    && std::getenv("RENOVICE_CFG_INTERIOR_ENDLESS_WHILE")
+                    && std::any_of(authoritative_loops.begin(), authoritative_loops.end(),
+                       [&](const st::Loop& inner) {
+                           return inner.kind == st::Loop::While
+                               && inner.body.size() < loop.body.size()
+                               && std::includes(loop.body.begin(), loop.body.end(),
+                                                inner.body.begin(), inner.body.end());
+                       });
+                if (!proven_endless && exits.size() != 1)
+                    return reject_setup("INTERIOR_WHILE_EXIT_COUNT");
                 if (!while_by_header.emplace(loop.header, &loop).second)
                     return reject_setup("DUPLICATE_WHILE_HEADER");
                 interior_exit_whiles.insert(loop.header);
+                if (proven_endless) endless_interior_whiles.insert(loop.header);
                 continue;
             }
             if (!header.is_branch || header.is_uncond || !renderable_cond(loop.header)
@@ -18873,45 +18985,18 @@ inexact_selector_fallback:
                     return true;
                 }
                 const st::Node& node = g->n[block];
-                if (std::getenv("RENOVICE_CFG_VALUE_CHAIN") && renderable_cond(block)) {
-                    const int join = node.succ_true;
-                    const auto& head = ip->code[node.first];
-                    const std::string op = ip->code[node.last].name;
-                    if (head.name == "MOVE" && join > block && canonical_state.count(join)
-                        && (op == "JUMPIF" || op == "JUMPIFNOT")) {
-                        std::vector<int> members, sources;
-                        int prev = -1;
-                        for (int cur = block; cur >= 0 && cur < join; ) {
-                            const st::Node& part = g->n[cur];
-                            if (!canonical_state.count(cur) || atomic_loop_preps.count(cur)
-                                || emitted.count(cur)
-                                || (prev >= 0 && part.preds != std::vector<int>{prev})) break;
-                            const auto& move = ip->code[part.first];
-                            if (move.name != "MOVE" || move.A != head.A || move.B == head.A) break;
-                            sources.push_back(move.B);
-                            members.push_back(cur);
-                            if (part.first == part.last) {
-                                const int next = part.succ_true >= 0 ? part.succ_true : part.succ_false;
-                                if (part.is_branch || part.is_return || next != join || sources.size() < 3)
-                                    break;
-                                const char* conjunction = op == "JUMPIF" ? " or " : " and ";
-                                out += ind(body_indent) + R(head.A) + " = (" + R(sources.front());
-                                for (size_t q = 1; q < sources.size(); ++q)
-                                    out += conjunction + R(sources[q]);
-                                out += ")\n" + ind(body_indent) + selector + " = "
-                                    + std::to_string(state_of(join)) + "\n";
-                                maxreg = std::max(maxreg, std::max((int)head.A,
-                                    *std::max_element(sources.begin(), sources.end())));
-                                emitted.insert(members.begin(), members.end());
-                                folded_states.insert(members.begin() + 1, members.end());
-                                return true;
-                            }
-                            const auto& test = ip->code[part.last];
-                            if (part.last != part.first + 1 || test.name != op || test.A != head.A
-                                || part.succ_true != join || part.succ_false <= cur) break;
-                            prev = cur;
-                            cur = part.succ_false;
-                        }
+                if (std::getenv("RENOVICE_CFG_VALUE_CHAIN")) {
+                    const auto allowed = [&](int part) {
+                        return canonical_state.count(part) && !atomic_loop_preps.count(part)
+                            && !emitted.count(part);
+                    };
+                    DispatchValueChain chain;
+                    if (dispatch_value_chain(block, allowed, false, chain)) {
+                        emit_dispatch_value(chain, body_indent);
+                        out += ind(body_indent) + selector + " = " + std::to_string(state_of(chain.join)) + "\n";
+                        emitted.insert(chain.members.begin(), chain.members.end());
+                        folded_states.insert(chain.members.begin() + 1, chain.members.end());
+                        return true;
                     }
                 }
                 emit_block(block, body_indent);
@@ -19225,7 +19310,8 @@ inexact_selector_fallback:
                             if (successor >= 0 && !loop.body.count(successor))
                                 exits.insert(successor);
                     }
-                    if (exits.size() != 1)
+                    const bool proven_endless = endless_interior_whiles.count(start) != 0;
+                    if (!proven_endless && exits.size() != 1)
                         return reject_render("FOR_PREP_WHILE_EXIT_COUNT", start, stop, terminal);
 
                     out += ind(indent) + "while true do\n";
@@ -19245,7 +19331,7 @@ inexact_selector_fallback:
                     const st::Loop* outer = while_item->second;
                     while_by_header.erase(start);
                     int guarded_body = -1;
-                    if (interior_exit_whiles.count(start)
+                    if (!proven_endless && interior_exit_whiles.count(start)
                         && std::getenv("RENOVICE_CFG_INTERIOR_GUARD_CHAIN")) {
                         const int outside = *exits.begin();
                         // A short-circuit header can have both successors inside the natural
@@ -19287,6 +19373,9 @@ inexact_selector_fallback:
                     loop_continue_targets = saved_targets;
                     loop_continue_enabled = saved_continue;
                     out += ind(indent) + "end\n";
+                    // Every path through the natural loop goes to another
+                    // member or its latch. There is no following block to own.
+                    if (proven_endless) return true;
                     const int outside = *exits.begin();
                     return outside == stop || outside == terminal
                         || emit_cfg(outside, stop, terminal, domain, indent);
@@ -19459,7 +19548,22 @@ inexact_selector_fallback:
                             && can_reach(initial_node.succ_false, candidate, local_follow, domain))
                             effect_candidates.push_back(candidate);
                 }
+                auto current_escape = loop_escapes.find(domain);
+                // With a direct latch edge, the next iteration cannot be
+                // searched for a repeat boundary. Let the loop own this split
+                // when its alternate exit already has an authoritative annex.
+                const bool direct_latch_owned_by_loop =
+                    std::getenv("RENOVICE_CFG_GUARD_KEEP_DIRECT_LATCH")
+                    && current_escape != loop_escapes.end()
+                    && current_escape->second.loop->kind == st::Loop::While
+                    && current_escape->second.loop->latch == terminal
+                    && current_escape->second.join < 0
+                    && !current_escape->second.annex.empty()
+                    && terminal != local_follow
+                    && (initial_node.succ_true == terminal
+                        || initial_node.succ_false == terminal);
                 for (int effect : effect_candidates) {
+                    if (direct_latch_owned_by_loop) break;
                     const bool direct_effect = effect == initial_node.succ_true
                         || effect == initial_node.succ_false;
                     const int other = !direct_effect ? start : effect == initial_node.succ_true

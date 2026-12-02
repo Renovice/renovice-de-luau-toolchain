@@ -2998,7 +2998,8 @@ static void install_certified_decompiler_defaults() {
 }
 
 int main(int argc, char** argv) {
-    // Promoted 99.5% (5,455/5,481) decompiler defaults (27 flags); see RESEARCH/DECOMPILER_994_INTEGRATION_2026-12-02.md.
+    // Promoted 99.73% (5,466/5,481) decompiler defaults (30 flags); see RESEARCH/DECOMPILER_994_INTEGRATION_2026-12-02.md
+    // and RESEARCH/DECOMPILER_TAIL_BATCH2_2026-12-02.md.
     // The RENOVICE_PROMOTED_DEFAULTS marker ensures child processes spawned by the candidate selector
     // inherit flags cleared via _putenv("X="). Setting RENOVICE_PROMOTED_DEFAULTS=0 restores legacy off-by-default
     // behavior for measurement comparisons only.
@@ -3031,6 +3032,9 @@ int main(int argc, char** argv) {
             "RENOVICE_INVERSE_SHARED_RETURN_GUARD",
             "RENOVICE_SPLIT_REF_CAPTURE_DECL",
             "RENOVICE_TRY_INVERSE_UNFOLD_BAD",
+            "RENOVICE_PROPER_VALUE_CHAIN",
+            "RENOVICE_CFG_INTERIOR_ENDLESS_WHILE",
+            "RENOVICE_SETUPVAL_FASTCALL_IMPORT_ORDER",
         };
         for (const char* name : kPromotedDefaultFlags) {
             if (!std::getenv(name)) _putenv_s(name, "1");

@@ -6750,3 +6750,12 @@ Finding: True (after rejecting an intermediate build at 5,462/5,481 where `Theme
 - Full corpus (`run-batch1-v2-full`, `--first-pass-only --dataflow`, clean env, 829.1 s): decompile/recompile/deterministic/CONST-ID 5,481/5,481; CFG-ID **5,463/5,481 (99.67%, 83,642/83,666 protos equal)**; dataflow **5,463/5,481**; **8 fixed, 0 regressed** vs `6a89a3d`; **18 modules (24 prototypes)** remain.
 Evidence: `RESEARCH/DECOMPILER_TAIL_BATCH1_2026-12-02.md`, `work/diagnostics/decompiler-integrate-2026-12-02/run-batch1-v2-full/results-u44.json`, `stock-comparison-batch1-v2.json`.
 Next Step: close the remaining 18 failing modules (24 prototypes).
+
+## 2026-12-02 - Tail batch 2: Proper value chains, interior endless while, and SETUPVAL fastcall import order (5,466 / 5,481)
+
+Hypothesis: importing `decompiler-tail18-v1/src/emit.h` onto `96dbae1` and promoting its three fixture-clean rules (`RENOVICE_PROPER_VALUE_CHAIN`, `RENOVICE_CFG_INTERIOR_ENDLESS_WHILE`, `RENOVICE_SETUPVAL_FASTCALL_IMPORT_ORDER`, 30 default flags total) clears `TouchControlsInterface`, `NemesisMission`, and `CoHMission` with zero regressions.
+Finding: True (while rejecting `RENOVICE_CFG_GUARD_KEEP_DIRECT_LATCH` as a default — 31-flag build `949b7ad4…` failed 6 legacy negative-control assertions in `cfg_class_fixtures.py` and stays opt-in until narrowed).
+- Built `bin/derecomp.exe` (`d04bd666…`, 0 warnings, all built-in selftests PASS). Fixtures (clean env): CFG 211/211, dataflow 181/181, input profile 16/16, proto shape 70/70.
+- Full corpus (`run-tail18-3fix-full`, `--first-pass-only --dataflow`, zero `--reuse`, clean env, 990.7 s): decompile/recompile/deterministic/CONST-ID 5,481/5,481; CFG-ID **5,466/5,481 (99.73%, 83,645/83,666 protos equal)**; dataflow **5,466/5,481**; **3 fixed, 0 regressed** vs `96dbae1`; **15 modules (21 prototypes)** remain.
+Evidence: `RESEARCH/DECOMPILER_TAIL_BATCH2_2026-12-02.md`, `work/diagnostics/decompiler-integrate-2026-12-02/run-tail18-3fix-full/results-u44.json`, `stock-comparison-tail18-3fix.json`.
+Next Step: narrow `RENOVICE_CFG_GUARD_KEEP_DIRECT_LATCH` (`SacrificeQuestChaseUmbra`) so all 211 fixtures pass, then close the remaining 14 modules.
