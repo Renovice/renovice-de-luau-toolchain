@@ -27,6 +27,7 @@ Last updated: 2026-09-05.
 | Semantic IR behavior / Warframe API trace | **150 / 150 and 11 / 11** | zero differences and zero vacuous cases in both mocked-runtime suites |
 | certified binary | `40BC733B43E366A7E65CFB40BDFD13D3F71B268C65F3841155B593D3F3DBA5D3` | SHA-256 of `bin/derecomp.exe`; default profile, no external experimental flags |
 | **2026-12-02 U44 full corpus (first-pass, default profile)** | **5,455 / 5,481 (99.53%)** | decompile/recompile/deterministic/CONST-ID 5,481/5,481; CFG-ID 5,455; dataflow 5,455 (83,632/83,666 protos equal; 26 modules remaining); fixtures 206/206 CFG, 177/177 DF, 16/16 profile, 70/70 proto-shape; `bin/derecomp.exe` `5973286280efc5a0ed9d19db07b7c9bf0fe4cb31616c713e3ca8a40446f38f5c` (27 promoted flags default; first-pass stock-identity only — see `RESEARCH/DECOMPILER_994_INTEGRATION_2026-12-02.md`) |
+| **2026-12-02 U44 full corpus (tail batch 1, default profile)** | **5,463 / 5,481 (99.67%)** | decompile/recompile/deterministic/CONST-ID 5,481/5,481; CFG-ID 5,463; dataflow 5,463 (83,642/83,666 protos equal; +8 fixed, 0 regressed; 18 modules / 24 protos remaining); fixtures 211/211 CFG, 181/181 DF, 16/16 profile, 70/70 proto-shape; `bin/derecomp.exe` `a087c205176b2259cfc30b86d052c21c76ae98de81dddaaaf4910d9b20429a62` (see `RESEARCH/DECOMPILER_TAIL_BATCH1_2026-12-02.md`) |
 
 This is a deterministic **360-file sample certificate**, not a full-5,386-file or exhaustive
 in-game-runtime claim. Raw `decompile-mod` now supplies the fixed point directly; the stable wrapper

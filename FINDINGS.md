@@ -6741,3 +6741,12 @@ Finding: True (after rejecting an intermediate 21-flag profile at 5,447 / 5,481 
 - Full corpus (`work/temp/update-check/stock-14f3d67d0e73d7ea`, `--first-pass-only --dataflow`, gate exe `494781ef...`): decompile/recompile/deterministic/CONST-ID 5,481/5,481; CFG-ID 5,455/5,481 (99.53%, 83,632/83,666 protos equal); dataflow 5,455/5,481; 0 regressions vs `tail-value-ownership-full`; 26 modules remain.
 Evidence: `RESEARCH/DECOMPILER_994_INTEGRATION_2026-12-02.md`, `work/diagnostics/decompiler-integrate-2026-12-02/run27/results-u44.json`, `stock-comparison-27.json`.
 Next Step: close the remaining 26 failing modules (34 prototypes; led by 12 FORGPREP-mismatch modules).
+
+## 2026-12-02 - Tail batch 1: dead-NOT branch fold + comparison eval order + minimal-mix tie-break (5,463 / 5,481)
+
+Hypothesis: folding a liveness-proven dead `NOT` immediately before a single-test `JUMPIF`/`JUMPIFNOT` (`dead_not_before_branch`) and preserving operand evaluation order (`B > A`/`B >= A`/`B == A`) in `chain_expr_setup`-folded comparisons (`cmp_eval_rhs_first`) close the `IF TRUTHY -> NOT` and `GETFIELD -> GETUPVAL` clusters without regressions.
+Finding: True (after rejecting an intermediate build at 5,462/5,481 where `ThemedDetailedPurchaseDialog` p187 regressed because `wide` tied `mix` at 258 and `m.cfg > best_cfg` dropped `mix`; preferring minimal per-prototype `mix` on CFG tie with `m.df >= f.df` resolved it cleanly).
+- Built `bin/derecomp.exe` (`a087c205...`, 0 warnings, all selftests PASS). Fixtures (clean env): CFG 211/211 (added `cmp_eval_order` + `dead_not_branch`), dataflow 181/181, input profile 16/16, proto shape 70/70.
+- Full corpus (`run-batch1-v2-full`, `--first-pass-only --dataflow`, clean env, 829.1 s): decompile/recompile/deterministic/CONST-ID 5,481/5,481; CFG-ID **5,463/5,481 (99.67%, 83,642/83,666 protos equal)**; dataflow **5,463/5,481**; **8 fixed, 0 regressed** vs `6a89a3d`; **18 modules (24 prototypes)** remain.
+Evidence: `RESEARCH/DECOMPILER_TAIL_BATCH1_2026-12-02.md`, `work/diagnostics/decompiler-integrate-2026-12-02/run-batch1-v2-full/results-u44.json`, `stock-comparison-batch1-v2.json`.
+Next Step: close the remaining 18 failing modules (24 prototypes).
