@@ -6768,3 +6768,24 @@ Finding: True (after rejecting intermediate `37f28b2` at 5,469/5,481 where a con
 - Full corpus (`run-batch3-v2-full`, `--first-pass-only --dataflow`, zero `--reuse`, clean env, 1,097.5 s): decompile/recompile/deterministic/CONST-ID 5,481/5,481; CFG-ID **5,472/5,481 (99.84%, 83,651/83,666 protos equal)**; dataflow **5,471/5,481 (99.82%)**; **5 fixed all-gates (6 CFG), 0 regressed** vs `c11c806`; **10 modules** remain.
 Evidence: `RESEARCH/DECOMPILER_TAIL_BATCH3_2026-12-02.md`, `work/diagnostics/decompiler-integrate-2026-12-02/run-batch3-v2-full/results-u44.json`, `stock-comparison-batch3-v2.json`.
 Next Step: close the final 10 failing modules (15 CFG-failing prototypes + KuvaPath p52 DF).
+
+
+---
+## 2026-12-02 — Decompiler tail batch 4: 100.00% U44 corpus certification (`5,481 / 5,481`, `83,666 / 83,666` prototypes)
+
+Hypothesis: The final 10 failing U44 modules (`KuvaPath`, `EventVendor`, `SlashDashNew`, `SearchTheDead`, `ProceduralLevel`, `LibraryScanner`, `EidolonMP`, `LoadOutRedux`, `PostCameraUpdateHud`, `ChatRedux`) can all be closed with general structural/inverse-emitter rules under the default profile with zero regressions.
+
+Finding: **True**.
+
+Evidence:
+- Commits `fd1468b`..`810e276` on `fix/final-10-2026-12-02` (fast-forwarded to `main` from `27161df`, not pushed):
+  1. `Proper` break-arm any-join inlining (`src/emit.h`, opt-out `RENOVICE_NO_PROPER_BREAK_ARM_ANY_JOIN`).
+  2. Indentation-dominance `loop_carried_read` in `dead_boolean_lifetime` (`src/emit.h`).
+  3. Merged-node leading setup attachment to `first_test` in `cond_value_stmt` (`inverse/inverse_emit.h`).
+  4. Short-circuit outer-skip guard + post-`chain_if` `ELSE_ENTRY` dispatch (`sub.exit = Ee`) (`inverse/inverse_emit.h`).
+  5. Safe 1-instruction constant exhaustion hoist restricted to `JUMPXEQKB` dead flags (`inverse/inverse_emit.h`).
+  6. Large-module targeted plain-inverse candidate `{chosen_env, true}` and `4 MB` cap (`src/u44_raw_cmd.h`).
+  7. Loop/block-scoped capture declarations, `IF_ELSE_THEN` split-`CLOSEUPVALS` wrapper, and threaded-relay loop exits (`inverse/inverse_emit.h`).
+- Clean `build.bat`: 0 warnings, 0 errors, all 8 built-in selftests PASS (`bin/derecomp.exe` SHA-256 `a976a79db835dac1cb73cee73ffede083994cb47a03eda2ec2760dbee266add3`).
+- Deterministic fixtures (clean env): `cfg_class` 211/211, `dataflow_identity` 181/181, `input_profile` 16/16, `proto_shape` 70/70 (**478 / 478 PASS**).
+- Clean zero-reuse full U44 corpus (`run-batch4-final-100pct`, `--jobs 12 --first-pass-only --dataflow --keep`, gate exe `494781ef…`, 866.4 s): decompile/recompile/deterministic/CONST-ID **5,481 / 5,481**; CFG-ID **5,481 / 5,481** (**83,666 / 83,666** prototypes equal); Dataflow-ID **5,481 / 5,481**; **+10 fixed, 0 regressed**. First-pass stock-identity only; see `RESEARCH/DECOMPILER_TAIL_BATCH4_2026-12-02.md`.
