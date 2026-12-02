@@ -89,9 +89,10 @@ FIXED_DEFECTS = {
     "call_move_live_multi": ("RENOVICE_NO_CALLMOVE_LIVE_SOURCE_GUARD", "source", "decompile"),
     # fixed by #64 (2026-10-09 batch 3)
     "loop_exit_test_register": ("RENOVICE_NO_WHILE_TAIL_TEST", "source", "decompile"),
-    # fixed by #76 (2026-10-09, two-exit loop escape joins)
-    "for_index_after_exit_o2": ("RENOVICE_NO_CFG_LOOP_ESCAPE_JOIN", "source", "decompile"),
-    "escape_pretest": ("RENOVICE_NO_CFG_LOOP_ESCAPE_PRETEST", "source", "decompile"),
+    # fixed by #76 (2026-10-09, two-exit loop escape joins); Proper break-arm any-join
+    # (2026-12-02) also preserves both under fallback, so the legacy control disables both.
+    "for_index_after_exit_o2": ("RENOVICE_NO_CFG_LOOP_ESCAPE_JOIN RENOVICE_NO_PROPER_BREAK_ARM_ANY_JOIN", "source", "decompile"),
+    "escape_pretest": ("RENOVICE_NO_CFG_LOOP_ESCAPE_PRETEST RENOVICE_NO_PROPER_BREAK_ARM_ANY_JOIN", "source", "decompile"),
 }
 # fixtures outside FIX_DF
 FIXED_FOLDERS = {"escape_pretest": os.path.join(HERE, "fixtures", "twoexit_2026_10_09"),
@@ -104,7 +105,7 @@ SHAPE_FIXED = {"setlist_batch_merge": "RENOVICE_NO_SETLIST_BATCH_MERGE RENOVICE_
                "scoped_capture_loop": "RENOVICE_NO_SCOPED_CAPTURE_LOCALS"}
 SHAPE_LEGACY_DF_FAILS = {"scoped_capture_loop"}
 # never inherit these from the caller's shell (PITFALLS A7)
-cc.OPT_OUTS = tuple(cc.OPT_OUTS) + tuple(sorted({switch for switch, _, _ in FIXED_DEFECTS.values()}
+cc.OPT_OUTS = tuple(cc.OPT_OUTS) + tuple(sorted({w for switch, _, _ in FIXED_DEFECTS.values() for w in switch.split()}
                                                  | {w for v in SHAPE_FIXED.values() for w in v.split()}))
 cc.O2_FIXTURES.add("for_index_after_exit_o2")
 cc.O2_FIXTURES.add("escape_pretest")
