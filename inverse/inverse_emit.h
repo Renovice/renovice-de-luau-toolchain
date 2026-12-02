@@ -213,18 +213,59 @@ private:
             if (mv != E.for_move_candidates.end()) E.suppress_insns.insert(mv->second.begin(), mv->second.end());
             E.emit_block(b, depth);
             EmitCtx in; in.exit = latch + 1; in.cont = latch; in.latch = latch;
-            // The early exit of an inlined search can skip the default LOADB.
+            // The early exit of an inlined search can skip the default exhaustion assignment
+            // (LOADB, LOADN, LOADNIL, LOADK, or a short straight-line default block before the join).
             // Keep both assignments at their original points and guard exhaustion
             // with a dispatch-only local, as in the main loop-escape renderer.
-            if (std::getenv("RENOVICE_INVERSE_EXHAUSTION_BOOL") && latch + 2 < end
-                && I(latch + 1).name == "LOADB" && I(latch + 1).C == 0
-                && node_at[(size_t)(latch + 1)] >= 0 && node_at[(size_t)(latch + 2)] >= 0) {
-                for (int q = last + 1; q < latch; ++q) {
-                    if (I(q).name != "JUMP" || I(q).target != latch + 2) continue;
-                    in.escape = latch + 2;
+            if (std::getenv("RENOVICE_INVERSE_EXHAUSTION_BOOL") && latch + 2 <= end
+                && node_at[(size_t)(latch + 1)] >= 0) {
+                int cand_esc = -1;
+                const auto& ex0 = I(latch + 1);
+                const bool one_const = (ex0.name == "LOADB" && ex0.C == 0)
+                    || ex0.name == "LOADN" || ex0.name == "LOADNIL" || ex0.name == "LOADK";
+                if (one_const && (latch + 2 == end || node_at[(size_t)(latch + 2)] >= 0)) {
+                    for (int q = last + 1; q < latch; ++q) {
+                        if (I(q).name == "JUMP" && I(q).target == latch + 2) {
+                            cand_esc = latch + 2;
+                            break;
+                        }
+                    }
+                }
+                if (cand_esc < 0) {
+                    // Multi-instruction straight-line exhaustion block [latch + 1, T) (e.g. KuvaPath p52).
+                    std::set<int> targets;
+                    for (int q = last + 1; q < latch; ++q) {
+                        if (I(q).name == "JUMP" && I(q).target > latch + 1 && I(q).target <= end)
+                            targets.insert(I(q).target);
+                    }
+                    if (targets.size() == 1) {
+                        const int T = *targets.begin();
+                        if (T - (latch + 1) <= 8 && (T == end || node_at[(size_t)T] >= 0)) {
+                            bool ok = true;
+                            for (int p2 = latch + 1; p2 < T; ++p2) {
+                                const auto& ins = I(p2);
+                                if (ins.name == "JUMP" || ins.name == "JUMPBACK" || ins.name == "RETURN"
+                                    || ins.name == "FORNPREP" || ins.name == "FORGPREP"
+                                    || ins.name == "FORNLOOP" || ins.name == "FORGLOOP") {
+                                    ok = false; break;
+                                }
+                                if (p2 > latch + 1 && node_at[(size_t)p2] >= 0) {
+                                    const auto& pn = g.n[(size_t)node_at[(size_t)p2]];
+                                    for (int pr : pn.preds) {
+                                        const int pfirst = g.n[(size_t)pr].first;
+                                        if (pfirst < latch + 1 || pfirst >= T) { ok = false; break; }
+                                    }
+                                    if (!ok) break;
+                                }
+                            }
+                            if (ok) cand_esc = T;
+                        }
+                    }
+                }
+                if (cand_esc >= 0) {
+                    in.escape = cand_esc;
                     in.escape_selector = "__renovice_state_" + std::to_string(last);
                     E.out += ind(depth) + "local " + in.escape_selector + " = 0\n";
-                    break;
                 }
             }
             E.out += ind(depth) + hdr + "\n";
@@ -331,16 +372,31 @@ private:
                 return S + 5;
             }
         }
-        // A shared bare return inside a loop can be expressed at the
-        // earlier guard. The separate fallthrough still uses the real latch.
-        if (std::getenv("RENOVICE_INVERSE_SHARED_RETURN_GUARD") && ctx.latch >= 0
-            && fpc == S && tpc > S && tpc < ctx.latch && tpc < end) {
+        // A shared bare or single-constant return can be expressed at the earlier guard.
+        if (std::getenv("RENOVICE_INVERSE_SHARED_RETURN_GUARD")
+            && fpc == S && tpc > S && tpc < end && (ctx.latch < 0 || tpc < ctx.latch)) {
             const st::Node& target = g.n[(size_t)nd.succ_true];
             const auto& ret = I(tpc);
             if (target.first == target.last && target.preds.size() > 1
                 && ret.name == "RETURN" && ret.B == 1) {
                 E.out += ind(depth) + "if " + E.cond_of(b, false) + " then return end\n";
                 return S;
+            }
+            if (target.first == tpc && target.last == tpc + 1 && target.preds.size() > 1
+                && tpc + 1 < end) {
+                const auto& ret2 = I(tpc + 1);
+                if (ret2.name == "RETURN" && ret2.B == 2 && ret2.A == ret.A) {
+                    std::string val;
+                    if (ret.name == "LOADNIL") val = "nil";
+                    else if (ret.name == "LOADB" && ret.C == 0) val = ret.B ? "true" : "false";
+                    else if (ret.name == "LOADN") val = std::to_string((int16_t)ret.Bx);
+                    else if (ret.name == "LOADK" && (int)ret.Bx < (int)ip.consts.size())
+                        val = ir::value_text(ip.consts[(size_t)ret.Bx]);
+                    if (!val.empty()) {
+                        E.out += ind(depth) + "if " + E.cond_of(b, false) + " then return " + val + " end\n";
+                        return S;
+                    }
+                }
             }
         }
         // A conditional can skip a private relay to the second arm. Parse

@@ -3036,6 +3036,7 @@ int main(int argc, char** argv) {
             "RENOVICE_CFG_INTERIOR_ENDLESS_WHILE",
             "RENOVICE_SETUPVAL_FASTCALL_IMPORT_ORDER",
             "RENOVICE_CFG_GUARD_KEEP_DIRECT_LATCH",
+            "RENOVICE_PROPER_DERIVED_ENTRY",
         };
         for (const char* name : kPromotedDefaultFlags) {
             if (!std::getenv(name)) _putenv_s(name, "1");

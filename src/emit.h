@@ -15372,14 +15372,33 @@ inexact_selector_fallback:
                     && boolean_definitions[left_reg] == occurrences[left_reg]
                     && boolean_definitions[left_reg] >= 2;
                 if (boolean_shape && !dead_boolean_lifetime) {
+                    // Forward-only liveness is unsound inside a loop if left_reg is read anywhere
+                    // in the function (a back-edge can carry this write to an earlier read in the
+                    // loop body, e.g. EidolonMP p103). Check enclosing indentation for loop openers.
+                    bool inside_loop = false;
+                    if (non_definition_uses.count(left_reg)) {
+                        size_t min_ind = indent;
+                        for (size_t back = i; back-- > 0;) {
+                            const size_t bi = indent_of(lines[back]);
+                            if (bi >= min_ind) continue;
+                            min_ind = bi;
+                            const std::string trimmed = lines[back].substr(bi);
+                            if (trimmed.rfind("while ", 0) == 0 || trimmed == "repeat"
+                                || trimmed.rfind("for ", 0) == 0) {
+                                inside_loop = true;
+                                break;
+                            }
+                            if (min_ind == 0) break;
+                        }
+                    }
                     // The compiler may reuse this scratch slot later. Prove that every later
                     // textual scope which mentions it begins with a definition-only overwrite.
                     // Crossing an `end`/`else` indentation boundary clears dominance, so a sibling
                     // read without its own overwrite is rejected.
                     bool dominated = false;
                     size_t definition_indent = 0;
-                    dead_boolean_lifetime = true;
-                    for (size_t q = i + 5; q < lines.size(); ++q) {
+                    dead_boolean_lifetime = !inside_loop;
+                    for (size_t q = i + 5; dead_boolean_lifetime && q < lines.size(); ++q) {
                         const size_t current_indent = indent_of(lines[q]);
                         if (dominated && current_indent < definition_indent)
                             dominated = false;
