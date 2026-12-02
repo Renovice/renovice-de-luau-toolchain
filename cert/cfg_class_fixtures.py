@@ -697,6 +697,30 @@ def main():
                     raise RuntimeError("mutation %s anchor not unique" % label)
                 mutant = compile_text(text.replace(old, new), temp, "tail.mutant_" + label.lower())
                 checks["TAIL_MUTATION_%s_FAILS" % label] = cfg_verdict(original, mutant) == "FAIL"
+
+            fixture = os.path.join(FIX, "cmp_eval_order.luau")
+            expected = trace(fixture, temp)
+            original = os.path.join(temp, "cmp_eval_order.original.lua_B")
+            run([DEC, "recompile", fixture, original])
+            fold_env = base_env()
+            fold_env["RENOVICE_SC_EXPR_FOLD_LEVELS"] = "0:2,1:2,2:2"
+            source, rebuilt = round_trip(original, temp, "cmp_eval_order.default", fold_env)
+            checks["CMP_EVAL_ORDER_DEFAULT_BEHAVIOR_SAME"] = trace(source, temp) == expected
+            checks["CMP_EVAL_ORDER_DEFAULT_CFG_IDENTITY"] = cfg_verdict(original, rebuilt) == "PASS"
+            legacy_cmp = dict(fold_env)
+            legacy_cmp["RENOVICE_NO_CMP_EVAL_ORDER"] = "1"
+            _, legacy_rebuilt = round_trip(original, temp, "cmp_eval_order.legacy", legacy_cmp)
+            checks["CMP_EVAL_ORDER_LEGACY_CFG_FAILS"] = cfg_verdict(original, legacy_rebuilt) == "FAIL"
+
+            fixture = os.path.join(FIX, "dead_not_branch.luau")
+            expected = trace(fixture, temp)
+            original = os.path.join(temp, "dead_not_branch.original.lua_B")
+            inline_env = base_env()
+            inline_env["RENOVICE_LUAU_INLINE_ANY"] = "1"
+            run([DEC, "recompile", fixture, original], env=inline_env)
+            source, rebuilt = round_trip(original, temp, "dead_not_branch.default")
+            checks["DEAD_NOT_BRANCH_DEFAULT_BEHAVIOR_SAME"] = trace(source, temp) == expected
+            checks["DEAD_NOT_BRANCH_DEFAULT_CFG_IDENTITY"] = cfg_verdict(original, rebuilt) == "PASS"
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
         print("FATAL %s" % error)
         return 2
