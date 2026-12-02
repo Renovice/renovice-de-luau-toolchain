@@ -15384,14 +15384,54 @@ inexact_selector_fallback:
                     && boolean_definitions[left_reg] == occurrences[left_reg]
                     && boolean_definitions[left_reg] >= 2;
                 if (boolean_shape && !dead_boolean_lifetime) {
+                    // Forward-only liveness is unsound inside a loop if left_reg is read earlier
+                    // in that enclosing loop body before any dominating overwrite (e.g. EidolonMP p103).
+                    // Use the same indentation-dominance rule as the forward scan below.
+                    bool loop_carried_read = false;
+                    if (non_definition_uses.count(left_reg)) {
+                        size_t outermost_loop = std::string::npos;
+                        size_t min_ind = indent;
+                        for (size_t back = i; back-- > 0;) {
+                            const size_t bi = indent_of(lines[back]);
+                            if (bi >= min_ind) continue;
+                            min_ind = bi;
+                            const std::string trimmed = lines[back].substr(bi);
+                            if (trimmed.rfind("while ", 0) == 0 || trimmed == "repeat"
+                                || trimmed.rfind("for ", 0) == 0) {
+                                outermost_loop = back;
+                            }
+                            if (min_ind == 0) break;
+                        }
+                        if (outermost_loop != std::string::npos) {
+                            bool dom_in_loop = false;
+                            size_t dom_ind = 0;
+                            for (size_t q = outermost_loop; q < i; ++q) {
+                                const size_t qi = indent_of(lines[q]);
+                                if (dom_in_loop && qi < dom_ind) dom_in_loop = false;
+                                std::vector<RegToken> qt = reg_tokens(lines[q]);
+                                int same = 0;
+                                RegToken only;
+                                for (const RegToken& tok : qt)
+                                    if (tok.reg == left_reg) { ++same; only = tok; }
+                                if (!same || dom_in_loop) continue;
+                                const bool def_only = same == 1
+                                    && only.first == qi
+                                    && only.last + 3 <= lines[q].size()
+                                    && lines[q].compare(only.last, 3, " = ") == 0;
+                                if (!def_only) { loop_carried_read = true; break; }
+                                dom_in_loop = true;
+                                dom_ind = qi;
+                            }
+                        }
+                    }
                     // The compiler may reuse this scratch slot later. Prove that every later
                     // textual scope which mentions it begins with a definition-only overwrite.
                     // Crossing an `end`/`else` indentation boundary clears dominance, so a sibling
                     // read without its own overwrite is rejected.
                     bool dominated = false;
                     size_t definition_indent = 0;
-                    dead_boolean_lifetime = true;
-                    for (size_t q = i + 5; q < lines.size(); ++q) {
+                    dead_boolean_lifetime = !loop_carried_read;
+                    for (size_t q = i + 5; dead_boolean_lifetime && q < lines.size(); ++q) {
                         const size_t current_indent = indent_of(lines[q]);
                         if (dominated && current_indent < definition_indent)
                             dominated = false;
