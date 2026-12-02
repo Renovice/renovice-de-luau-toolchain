@@ -449,21 +449,14 @@ static int cmd_decompile_mod_u44(int argc, char** argv) {
                     if (c.second && c.first.find("RENOVICE_INLINE_LOCAL_DECL") != std::string::npos) keep.push_back(c);
                 cands.swap(keep);
             }
-            // With a single failing prototype, try the targeted no-value-flip and plain-inverse
-            // renders before spending the budget on broader variants.
+            // With a single failing prototype, try the targeted no-value-flip
+            // render before spending the budget on broader variants.
             if (small_enough && cur.bad.size() == 1) {
-                size_t slot = 1;
-                for (const std::pair<std::string, bool>& targeted : {
-                        std::pair<std::string, bool>{wide_env + ";RENOVICE_INVERSE_STACK_LOCALS=1;RENOVICE_STACK_NO_VALUE_FLIP=1", true},
-                        std::pair<std::string, bool>{chosen_env, true}}) {
-                    if (slot >= cands.size()) break;
-                    const auto early = cands.begin() + (ptrdiff_t)slot;
-                    const auto found = std::find(early, cands.end(), targeted);
-                    if (found != cands.end()) {
-                        std::rotate(early, found, found + 1);
-                        ++slot;
-                    }
-                }
+                const std::pair<std::string, bool> targeted{
+                    wide_env + ";RENOVICE_INVERSE_STACK_LOCALS=1;RENOVICE_STACK_NO_VALUE_FLIP=1", true};
+                const auto early = cands.begin() + 1;
+                const auto found = std::find(early, cands.end(), targeted);
+                if (found != cands.end()) std::rotate(early, found, found + 1);
             }
             // A legal fallthrough can let the walker replace a formerly rejected prototype.
             // Score the previous fallback too if the first render still loses dataflow.
