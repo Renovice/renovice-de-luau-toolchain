@@ -172,9 +172,10 @@ DECOMPILER_FIXTURES = {
     # (2026-11-07) a merged short-circuit chain node is still a pure test for the next pair
     "merged_chain_break": "RENOVICE_NO_SC_MERGED_CHAIN_PURE",
     # (2026-11-07) a generic FORGPREP in an IfThen's compound head is an earlier loop, not the decision
-    "compound_if_head_for": "RENOVICE_NO_COMPOUND_HEAD_PREP_GUARD RENOVICE_NO_WHILE_FORGLOOP_IDENTITY",
+    # (2026-12-02) RENOVICE_NO_CFG_GUARD_KEEP_DIRECT_LATCH: direct-latch loop ownership handles this in the CFG renderer
+    "compound_if_head_for": "RENOVICE_NO_COMPOUND_HEAD_PREP_GUARD RENOVICE_NO_WHILE_FORGLOOP_IDENTITY RENOVICE_NO_CFG_GUARD_KEEP_DIRECT_LATCH",
     # (2026-11-07) only a loop's OWN for-latch makes it a for body; a nested latch kept the while
-    "nested_for_latch_while": "RENOVICE_NO_OWN_LATCH_FOR_BODY",
+    "nested_for_latch_while": "RENOVICE_NO_OWN_LATCH_FOR_BODY RENOVICE_NO_CFG_GUARD_KEEP_DIRECT_LATCH",
     # (2026-11-07) `for ... do break end`: latch back edge on its own exit, dead body
     "degenerate_for_break": "RENOVICE_NO_DEGENERATE_FOR",
     # (2026-11-07) a generic for reduced from its latch has no setup part
@@ -502,6 +503,7 @@ def main():
             # (#83) the residue came from a break-arm selector, which the break arm printed inside its
             # loop no longer creates
             legacy_env["RENOVICE_NO_INLINE_BREAK_ARM"] = "1"
+            legacy_env["RENOVICE_NO_CFG_GUARD_KEEP_DIRECT_LATCH"] = "1"
             checks["SELECTOR_RESIDUE_LEGACY_NOT_CLOSED"] = not closes_within(
                 original, temp, "selector_residue.legacy_close", 5, legacy_env)
             legacy_source, legacy_rebuilt = round_trip(original, temp, "selector_residue.legacy",

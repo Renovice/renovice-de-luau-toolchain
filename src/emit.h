@@ -19554,6 +19554,7 @@ inexact_selector_fallback:
                 // when its alternate exit already has an authoritative annex.
                 const bool direct_latch_owned_by_loop =
                     std::getenv("RENOVICE_CFG_GUARD_KEEP_DIRECT_LATCH")
+                    && !std::getenv("RENOVICE_NO_CFG_GUARD_KEEP_DIRECT_LATCH")
                     && current_escape != loop_escapes.end()
                     && current_escape->second.loop->kind == st::Loop::While
                     && current_escape->second.loop->latch == terminal
