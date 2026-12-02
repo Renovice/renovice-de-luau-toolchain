@@ -6759,3 +6759,12 @@ Finding: True (while rejecting `RENOVICE_CFG_GUARD_KEEP_DIRECT_LATCH` as a defau
 - Full corpus (`run-tail18-3fix-full`, `--first-pass-only --dataflow`, zero `--reuse`, clean env, 990.7 s): decompile/recompile/deterministic/CONST-ID 5,481/5,481; CFG-ID **5,466/5,481 (99.73%, 83,645/83,666 protos equal)**; dataflow **5,466/5,481**; **3 fixed, 0 regressed** vs `96dbae1`; **15 modules (21 prototypes)** remain.
 Evidence: `RESEARCH/DECOMPILER_TAIL_BATCH2_2026-12-02.md`, `work/diagnostics/decompiler-integrate-2026-12-02/run-tail18-3fix-full/results-u44.json`, `stock-comparison-tail18-3fix.json`.
 Next Step: narrow `RENOVICE_CFG_GUARD_KEEP_DIRECT_LATCH` (`SacrificeQuestChaseUmbra`) so all 211 fixtures pass, then close the remaining 14 modules.
+
+## 2026-12-02 - Tail batch 3: dissolved-loop children, widened inverse exhaustion/shared-return guards, direct-latch & derived-entry promotion (5,471 / 5,481)
+
+Hypothesis: promoting `RENOVICE_CFG_GUARD_KEEP_DIRECT_LATCH` (with legacy opt-out for the 3 CFG-owned controls) and `RENOVICE_PROPER_DERIVED_ENTRY`, descending `OfferNestedLoopChildren` into dissolved `NaturalLoop`/`While` regions, and widening `RENOVICE_INVERSE_EXHAUSTION_BOOL` and `RENOVICE_INVERSE_SHARED_RETURN_GUARD` close five more tail modules with zero regressions.
+Finding: True (after rejecting intermediate `37f28b2` at 5,469/5,481 where a conservative `loop_carried_read` guard on `dead_boolean_lifetime` regressed `BasicRailJackPatrol` and `LotusUtilities`; reverting it in `38bdde2` restored both cleanly).
+- Built `bin/derecomp.exe` (`39a4a315…`, 0 warnings, all 8 built-in selftests PASS). Fixtures (clean env): CFG 211/211, dataflow 181/181, input profile 16/16, proto shape 70/70.
+- Full corpus (`run-batch3-v2-full`, `--first-pass-only --dataflow`, zero `--reuse`, clean env, 1,097.5 s): decompile/recompile/deterministic/CONST-ID 5,481/5,481; CFG-ID **5,472/5,481 (99.84%, 83,651/83,666 protos equal)**; dataflow **5,471/5,481 (99.82%)**; **5 fixed all-gates (6 CFG), 0 regressed** vs `c11c806`; **10 modules** remain.
+Evidence: `RESEARCH/DECOMPILER_TAIL_BATCH3_2026-12-02.md`, `work/diagnostics/decompiler-integrate-2026-12-02/run-batch3-v2-full/results-u44.json`, `stock-comparison-batch3-v2.json`.
+Next Step: close the final 10 failing modules (15 CFG-failing prototypes + KuvaPath p52 DF).
