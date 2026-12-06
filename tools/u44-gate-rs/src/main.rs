@@ -38,10 +38,10 @@ struct ModResult {
 }
 
 fn parse_args() -> Args {
-    let mut stock = PathBuf::from("work/failure-clusters-2026-11-02/stock-2026.10.22.13.12");
+    let mut stock = PathBuf::from("work/stock-2026.10.22.13.12");
     let mut exe = PathBuf::from("bin/derecomp.exe");
-    let mut baseline = PathBuf::from("work/failure-clusters-2026-11-02/run-14c22656/results-u44.tsv");
-    let mut mode = String::from("failing");
+    let mut baseline = PathBuf::from("work/results-u44-baseline.tsv");
+    let mut mode = String::from("all");
     let mut list_file = None;
     let mut jobs = thread::available_parallelism().map(|n| n.get()).unwrap_or(8);
     let mut dataflow = false;
