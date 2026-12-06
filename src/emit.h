@@ -1578,14 +1578,30 @@ struct Emitter {
         // run __lt/__le/__eq, and luau-compile keeps the jump. Truthiness tests (JUMPIF/JUMPIFNOT)
         // are unobservable and stay dropped (gate S3). RENOVICE_NO_EMPTY_COMPARE_IF restores it.
         static const bool empty_compare_if = !std::getenv("RENOVICE_NO_EMPTY_COMPARE_IF");
-        if (empty_compare_if && !dispatcher_owns_branch && !emitted_region_escape && n.is_branch && !n.branch_predicate
+        if (empty_compare_if && !dispatcher_owns_branch && !emitted_region_escape && n.is_branch
             && n.succ_true >= 0 && n.succ_true == n.succ_false && n.last >= 0
             && n.last < (int)ip->code.size()) {
-            const int op = ip->code[n.last].op;
-            const bool truthiness = op == 0x4b || op == 0x18;
-            const bool loop_op = op == 0x0a || op == 0x1e || op == 0x47 || op == 0x0b
-                || op == 0x30 || op == 0x1b;
-            if (!truthiness && !loop_op)
+            auto is_compare_op = [](int op) {
+                const bool truthiness = op == 0x4b || op == 0x18;
+                const bool loop_op = op == 0x0a || op == 0x1e || op == 0x47 || op == 0x0b
+                    || op == 0x30 || op == 0x1b;
+                return !truthiness && !loop_op;
+            };
+            bool emit_empty = false;
+            if (!n.branch_predicate) {
+                emit_empty = is_compare_op(ip->code[n.last].op);
+            } else {
+                std::function<bool(const st::PredicatePtr&)> has_cmp =
+                    [&](const st::PredicatePtr& p) -> bool {
+                        if (!p) return false;
+                        if (p->kind == st::Predicate::Test)
+                            return p->test_insn >= 0 && p->test_insn < (int)ip->code.size()
+                                && is_compare_op(ip->code[p->test_insn].op);
+                        return has_cmp(p->left) || has_cmp(p->right);
+                    };
+                emit_empty = has_cmp(n.branch_predicate);
+            }
+            if (emit_empty)
                 // One line: the unused-boolean canonicalizer rewrites a two-line empty `if` into
                 // `local unused = cmp`, a boolean diamond the stock jump does not have.
                 // `if X then end` compiles to "jump past the empty arm unless X": X is the negation
@@ -15592,7 +15608,8 @@ inexact_selector_fallback:
                                bool ownership_collision_retry = false,
                                bool prefer_structured_plain = false,
                                bool expanded_boundary_proofs = false,
-                               bool expanded_guard_terminals = false) {
+                               bool expanded_guard_terminals = false,
+                               bool allow_private_terminal_follow = false) {
         if (expanded_boundary_proofs
             && std::getenv("RENOVICE_CFG_GUARD_TERMINALS_INITIAL_RETRY"))
             expanded_guard_terminals = true;
@@ -16680,6 +16697,7 @@ inexact_selector_fallback:
         int successful_plain_acyclic_dispatches = 0;
         bool emitted_guard_repeat_with_plain_dispatch = false;
         int successful_guard_repeats = 0;
+        int guard_repeat_depth = 0;
         int last_guard_repeat_loop_depth = -1;
         size_t last_guard_repeat_domain_size = 0;
         emit_guard_to_effect = [&](int block, int effect, int exit,
@@ -16750,10 +16768,31 @@ inexact_selector_fallback:
                  || (expanded_boundary_proofs && expanded_guard_terminals
                      && std::getenv("RENOVICE_CFG_EXPANDED_GUARD_EXIT_TAIL")))
                 && !can_reach(block, effect, exit, domain)
-                && exact_paths_end_at(block, exit, exit, domain)) {
-                if (!emit_cfg(block, exit, -1, domain, indent)) return false;
-                out += ind(indent) + "break\n";
-                return true;
+                && (exact_paths_end_at(block, exit, exit, domain)
+                    || (allow_private_terminal_follow && guard_allows_terminal_returns && !domain
+                        && paths_reach_shared_return_or_return(block, exit, domain, -1, -1)))) {
+                bool shared_tail_return = false;
+                if (guard_allows_terminal_returns && !exact_paths_end_at(block, exit, exit, domain)) {
+                    for (int ret : reachable) {
+                        if (ret == exit || !g->n[ret].is_return || !in_render_domain(domain, ret))
+                            continue;
+                        if (can_reach(block, ret, exit, domain)
+                            && (can_reach(effect, ret, exit, domain)
+                                || can_reach(exit, ret, -1, domain))) {
+                            shared_tail_return = true;
+                            break;
+                        }
+                    }
+                }
+                if (!shared_tail_return) {
+                    if (!emit_cfg(block, exit, -1, domain, indent)) return false;
+                    const std::string break_line = ind(indent) + "break\n";
+                    const bool ends_with_break = out.size() >= break_line.size()
+                        && out.compare(out.size() - break_line.size(), break_line.size(), break_line) == 0;
+                    if (!ends_with_break)
+                        out += break_line;
+                    return true;
+                }
             }
             if (expanded_boundary_proofs && std::getenv("RENOVICE_CFG_GUARD_ATOMIC_JOIN")) {
                 const int join = block < (int)postdom.size()
@@ -17405,7 +17444,18 @@ inexact_selector_fallback:
                              "CFG_FOR_ENTER pidx=%d start=%d stop=%d terminal=%d indent=%d emitted=%d\n",
                              pidx, start, stop, terminal, indent,
                              emitted.count(start) ? 1 : 0);
-            if (start < 0 || start == stop || start == terminal) return true;
+            if (start < 0 || start == stop) return true;
+            if (start == terminal) {
+                // Inside a loop body (`domain != nullptr`), reaching the loop latch `terminal`
+                // while an enclosing `if`/`else` still has a pending continuation `stop` (`!= terminal`)
+                // is an explicit `continue` back-edge (e.g. HardModeDaily p4). Returning without
+                // emitting `continue` silently dropped the back-edge and fell through to `stop`.
+                if (stop >= 0 && terminal != stop && domain != nullptr && guard_repeat_depth == 0
+                    && !std::getenv("RENOVICE_NO_CFG_TERMINAL_CONTINUE")) {
+                    out += ind(indent) + "continue\n";
+                }
+                return true;
+            }
             if (start >= (int)g->n.size())
                 return reject_render("START_OUT_OF_RANGE", start, stop, terminal);
             if (!g->n[start].reach)
@@ -17728,16 +17778,26 @@ inexact_selector_fallback:
                 && renderable_cond(start)) {
                 int local_follow = start >= 0 && start < (int)postdom.size()
                     ? st::ipostdom(postdom, start) : -1;
-                if (local_follow < 0 && expanded_boundary_proofs && terminal >= 0
+                bool top_level_early_guard_join = false;
+                if (local_follow < 0 && expanded_boundary_proofs
+                    && (terminal >= 0 || allow_private_terminal_follow)
                     && std::getenv("RENOVICE_CFG_EARLY_GUARD_JOIN")) {
                     // A private return can erase the global post-dominator while
-                    // both surviving arms still share a continuation before the
-                    // loop latch. Find that bounded join before selecting a guard
-                    // effect; using the latch itself can overlap a shared suffix.
+                    // both surviving arms still share a continuation (or a shared
+                    // terminal return at top level). Find that bounded join before
+                    // selecting a guard effect.
                     int earliest = INT_MAX;
                     for (int candidate : reachable) {
                         if (candidate == start || candidate == stop || candidate == terminal
-                            || emitted.count(candidate) || g->n[candidate].is_return
+                            || emitted.count(candidate)
+                            || (g->n[candidate].is_return
+                                && (!allow_private_terminal_follow
+                                    || candidate == initial_node.succ_true
+                                    || candidate == initial_node.succ_false
+                                    || !can_reach(initial_node.succ_true, candidate,
+                                                  initial_node.succ_false, domain)
+                                    || !can_reach(initial_node.succ_false, candidate,
+                                                  initial_node.succ_true, domain)))
                             || !in_render_domain(domain, candidate)
                             || g->n[candidate].first <= initial_node.first
                             || g->n[candidate].first >= earliest
@@ -17759,6 +17819,114 @@ inexact_selector_fallback:
                         if (shares_return) continue;
                         earliest = g->n[candidate].first;
                         local_follow = candidate;
+                        if (terminal < 0) top_level_early_guard_join = true;
+                    }
+                }
+                // PRIVATE-TERMINAL GUARD CONTINUATION (2026-12-06):
+                // A short-circuit guard targeting a private return arm (`if a or b then return end; <next>`)
+                // has no global post-dominator because the return terminates, and `<next>` may have only
+                // one predecessor (so multi-pred join searches miss it). Inside a loop, falling back to
+                // `pending_follow = stop` extends the guard across subsequent independent statements and
+                // fails with GUARD_CHAIN_NO_BOUNDARY_EDGE (e.g. TauDropshipAvatar p9).
+                // Prove the exact single continuation of the prefix that can still reach `eff`: if every
+                // non-`eff` exit from that prefix lands at one unique block `cand_follow` that cannot
+                // reach `eff`, emit the one-shot `repeat ... until true` for `{prefix, eff}` and resume
+                // `emit_cfg` at `cand_follow`.
+                if (local_follow < 0 && allow_private_terminal_follow
+                    && !std::getenv("RENOVICE_NO_CFG_PRIVATE_TERMINAL_FOLLOW")) {
+                    auto is_private_return_arm = [&](int eff, std::set<int>& eff_nodes) {
+                        eff_nodes.clear();
+                        std::vector<int> work{eff};
+                        while (!work.empty()) {
+                            const int u = work.back(); work.pop_back();
+                            if (u < 0 || u >= (int)g->n.size() || !g->n[u].reach) return false;
+                            if (u == start || u == stop || u == terminal || emitted.count(u)) return false;
+                            if (!in_render_domain(domain, u)) return false;
+                            if (!eff_nodes.insert(u).second) continue;
+                            const st::Node& un = g->n[u];
+                            if (un.is_return) continue;
+                            if (un.succ_true < 0 && un.succ_false < 0) return false;
+                            if (un.succ_true >= 0) work.push_back(un.succ_true);
+                            if (un.succ_false >= 0) work.push_back(un.succ_false);
+                        }
+                        return !eff_nodes.empty();
+                    };
+                    for (int eff : {initial_node.succ_true, initial_node.succ_false}) {
+                        const int other = eff == initial_node.succ_true
+                            ? initial_node.succ_false : initial_node.succ_true;
+                        if (eff < 0 || eff >= (int)g->n.size() || eff == start || eff == stop
+                            || eff == terminal || emitted.count(eff)
+                            || !in_render_domain(domain, eff)) continue;
+                        if (other < 0 || other >= (int)g->n.size() || other == stop
+                            || other == terminal || emitted.count(other)
+                            || !in_render_domain(domain, other)) continue;
+                        std::set<int> eff_nodes;
+                        if (!is_private_return_arm(eff, eff_nodes)) continue;
+                        if (!can_reach(other, eff, terminal, domain)) continue;
+                        std::set<int> prefix{start};
+                        std::vector<int> work{other};
+                        bool bad_prefix = false;
+                        while (!work.empty()) {
+                            const int u = work.back(); work.pop_back();
+                            if (u == eff || u == stop || u == terminal || prefix.count(u)) continue;
+                            if (u < 0 || u >= (int)g->n.size() || !g->n[u].reach
+                                || emitted.count(u) || !in_render_domain(domain, u)) {
+                                bad_prefix = true; break;
+                            }
+                            if (eff_nodes.count(u)) { bad_prefix = true; break; }
+                            if (!can_reach(u, eff, terminal, domain)) continue;
+                            prefix.insert(u);
+                            const st::Node& un = g->n[u];
+                            if (un.succ_true >= 0) work.push_back(un.succ_true);
+                            if (un.succ_false >= 0) work.push_back(un.succ_false);
+                        }
+                        if (bad_prefix || prefix.size() < 2) continue;
+                        std::set<int> exits;
+                        for (int u : prefix) {
+                            for (int s : {g->n[u].succ_true, g->n[u].succ_false}) {
+                                if (s < 0 || s == eff || prefix.count(s)) continue;
+                                exits.insert(s);
+                            }
+                        }
+                        if (exits.size() != 1) continue;
+                        const int cand_follow = *exits.begin();
+                        if (cand_follow < 0 || cand_follow >= (int)g->n.size()
+                            || cand_follow == start || cand_follow == eff
+                            || eff_nodes.count(cand_follow) || emitted.count(cand_follow)) continue;
+                        if (cand_follow != stop && cand_follow != terminal
+                            && !in_render_domain(domain, cand_follow)) continue;
+                        if (can_reach(cand_follow, eff, terminal, domain)) continue;
+                        if (path_contains_loop_before(start, eff, cand_follow, domain)) continue;
+                        if (!exact_paths_end_at(other, eff, cand_follow, domain)
+                            || !can_reach(other, eff, cand_follow, domain)
+                            || !can_reach(other, cand_follow, eff, domain)) continue;
+                        const std::set<int> pt_emitted_before = emitted;
+                        const std::set<int> pt_suppressed_before = suppress_insns;
+                        const size_t pt_output_before = out.size();
+                        const int pt_state_serial_before = state_name_serial;
+                        out += ind(indent) + "repeat\n";
+                        ++guard_repeat_depth;
+                        const bool guard_ok =
+                            emit_guard_to_effect(start, eff, cand_follow, domain, indent + 1);
+                        const bool eff_ok = guard_ok
+                            && emit_cfg(eff, cand_follow, terminal, domain, indent + 1);
+                        --guard_repeat_depth;
+                        if (!eff_ok) {
+                            emitted = pt_emitted_before;
+                            suppress_insns = pt_suppressed_before;
+                            out.resize(pt_output_before);
+                            state_name_serial = pt_state_serial_before;
+                            continue;
+                        }
+                        out += ind(indent) + "until true\n";
+                        const bool tail_ok = cand_follow == stop || cand_follow == terminal
+                            || emit_cfg(cand_follow, stop, terminal, domain, indent);
+                        if (tail_ok) return true;
+                        emitted = pt_emitted_before;
+                        suppress_insns = pt_suppressed_before;
+                        out.resize(pt_output_before);
+                        state_name_serial = pt_state_serial_before;
+                        continue;
                     }
                 }
                 const bool pending_follow = local_follow < 0 && expanded_boundary_proofs && stop >= 0
@@ -17867,11 +18035,15 @@ inexact_selector_fallback:
                         last_guard_repeat_loop_depth = flat_last_guard_depth_before;
                         last_guard_repeat_domain_size = flat_last_guard_domain_before;
                     }
+                    const std::set<int> gr_emitted_before = emitted;
+                    const std::set<int> gr_suppressed_before = suppress_insns;
                     const size_t emitted_before = emitted.size();
                     const size_t output_before = out.size();
+                    const int gr_state_serial_before = state_name_serial;
                     const int plain_dispatches_before =
                         successful_plain_acyclic_dispatches;
                     out += ind(indent) + "repeat\n";
+                    ++guard_repeat_depth;
                     const bool terminal_returns_before = guard_allows_terminal_returns;
                     if (expanded_boundary_proofs && expanded_guard_terminals
                         && std::getenv("RENOVICE_CFG_GUARD_PRIVATE_TERMINALS"))
@@ -17879,13 +18051,21 @@ inexact_selector_fallback:
                     const bool guard_rendered =
                         emit_guard_to_effect(start, effect, local_follow, domain, indent + 1);
                     guard_allows_terminal_returns = terminal_returns_before;
-                    if (!guard_rendered
-                        || !emit_cfg(effect, local_follow, terminal, domain, indent + 1)) {
+                    const bool eff_rendered = guard_rendered
+                        && emit_cfg(effect, local_follow, terminal, domain, indent + 1);
+                    --guard_repeat_depth;
+                    if (!eff_rendered) {
                         // This candidate is a proof path, not a speculative formatter. Restore the
                         // text but leave the function rejected if it consumed graph nodes; retrying
                         // a different structure after partial ownership would hide the real error.
                         out.resize(output_before);
                         successful_plain_acyclic_dispatches = plain_dispatches_before;
+                        if (top_level_early_guard_join) {
+                            emitted = gr_emitted_before;
+                            suppress_insns = gr_suppressed_before;
+                            state_name_serial = gr_state_serial_before;
+                            continue;
+                        }
                         if (emitted.size() != emitted_before) return false;
                         continue;
                     }
@@ -17935,9 +18115,11 @@ inexact_selector_fallback:
                     // cannot reach this terminal. A one-shot guard preserves every
                     // prefix event and executes the shared terminal only on its edges.
                     out += ind(indent) + "repeat\n";
-                    if (!emit_guard_to_effect(start, effect, stop, domain, indent + 1))
-                        return false;
-                    if (!emit_cfg(effect, stop, terminal, domain, indent + 1)) return false;
+                    ++guard_repeat_depth;
+                    const bool g_ok = emit_guard_to_effect(start, effect, stop, domain, indent + 1)
+                        && emit_cfg(effect, stop, terminal, domain, indent + 1);
+                    --guard_repeat_depth;
+                    if (!g_ok) return false;
                     out += ind(indent) + "until true\n";
                     return true;
                 }
@@ -18052,11 +18234,13 @@ inexact_selector_fallback:
                     const bool saved_private_return_guard = first_pass_private_return_guard;
                     first_pass_private_return_guard = !allow_private_return_arms;
                     out += ind(indent) + "repeat\n";
+                    ++guard_repeat_depth;
                     const bool guard_rendered =
                         emit_guard_to_effect(start, guard_return, guard_exit,
                                              domain, indent + 1)
                         && emit_cfg(guard_return, guard_exit, terminal,
                                     domain, indent + 1);
+                    --guard_repeat_depth;
                     first_pass_private_return_guard = saved_private_return_guard;
                     if (guard_rendered) {
                         out += ind(indent) + "until true\n";
@@ -19060,6 +19244,17 @@ inexact_selector_fallback:
                     *this = saved_emitter;
                     cfg_rendered = emit_cfg_for_function(1, true, nullptr, nullptr,
                                                          true, false, true, true);
+                }
+            }
+            if (!cfg_rendered && try_cfg
+                && !std::getenv("RENOVICE_NO_CFG_PRIVATE_TERMINAL_FOLLOW")) {
+                *this = saved_emitter;
+                cfg_rendered = emit_cfg_for_function(1, false, nullptr, nullptr,
+                                                     false, true, true, true, true);
+                if (!cfg_rendered) {
+                    *this = saved_emitter;
+                    cfg_rendered = emit_cfg_for_function(1, true, nullptr, nullptr,
+                                                         false, true, true, true, true);
                 }
             }
             used_cfg_renderer = cfg_rendered;

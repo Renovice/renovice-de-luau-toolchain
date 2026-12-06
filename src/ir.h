@@ -204,7 +204,7 @@ inline KVal resolve_const(const de::Const& c, const std::vector<std::string>& po
         case 7: {
             k.kind = KKind::Vector; float v[4] = {0,0,0,0};
             if (c.raw.size() >= 16) std::memcpy(v, c.raw.data(), 16); else k.resolved = false;
-            char b[96]; std::snprintf(b, sizeof b, "Vector3(%g, %g, %g)", v[0], v[1], v[2]); k.text = b; break;
+            char b[128]; std::snprintf(b, sizeof b, "Vector3(%.9g, %.9g, %.9g)", v[0], v[1], v[2]); k.text = b; break;
         }
         case 9: {
             k.kind = KKind::Int64; k.i64 = c.sign ? -(int64_t)c.val : (int64_t)c.val;

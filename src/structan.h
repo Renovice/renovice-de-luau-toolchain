@@ -405,7 +405,10 @@ struct Analyzer {
         dag_header_blocks.clear();
         region_block_set(n, dag_header_blocks);
         int guard = 0;
-        while (live.size() > 1 && guard++ < 100000) if (!step()) break;
+        const bool defer_late = !std::getenv("RENOVICE_NO_DEFER_LATE_TERM_IFTHEN");
+        while (live.size() > 1 && guard++ < 100000) {
+            if (!step(!defer_late) && (!defer_late || !step(true))) break;
+        }
         dag_header_blocks = saved_header_blocks;
         --loop_body_dag_depth;
         const size_t live_left = live.size();
@@ -446,8 +449,17 @@ struct Analyzer {
         return root;
     }
 
+    int region_min_block(int r) const {
+        if (r < 0 || r >= (int)regions.size()) return INT_MAX;
+        const Region& rg = regions[r];
+        if (rg.kind == RK::Basic) return rg.block >= 0 ? rg.block : INT_MAX;
+        int best = INT_MAX;
+        for (int p : rg.parts) best = std::min(best, region_min_block(p));
+        return best;
+    }
+
     // One reduction pass. Returns true if anything collapsed.
-    bool step() {
+    bool step(bool allow_late_term_ifthen = true) {
         std::vector<int> order(live.begin(), live.end());
         for (int n : order) {
             if (!live.count(n)) continue;
@@ -492,6 +504,20 @@ struct Analyzer {
                     for (int x : touts) if (!succ[n].count(x)) { absorbable = false; break; }
                     if (touts.count(t)) absorbable = false; // self-loop: handled elsewhere
                     if (!absorbable) continue;
+                    // LATE TERMINATING ARM DEFERRAL (2026-12-06):
+                    // When `n` has two successors and `t` is a terminating (`return`) arm at a HIGHER
+                    // block/PC than the other private successor `f`, `t` is the `else` arm of
+                    // `if cond then <f> else <t> end` (not an early-return guard before `f`). Eagerly
+                    // absorbing `t` as `IfThen(n, t)` inverts the branch and emits closures in `t`
+                    // BEFORE closures in `f`, swapping sibling prototype indices (CONST-ID Family C2).
+                    // Defer absorbing `t` until `f` finishes reducing so `IfThenElse(n, f, t)` matches
+                    // in stock PC order; fall back to `allow_late_term_ifthen=true` if nothing else reduces.
+                    if (!allow_late_term_ifthen && touts.empty() && ss_all.size() == 2) {
+                        int other = (ss_all[0] == t) ? ss_all[1] : ss_all[0];
+                        if (other != n && npred(other) == 1
+                            && region_min_block(t) > region_min_block(other))
+                            continue;
+                    }
                     std::set<int> outs;
                     for (int x : succ[n]) if (x != t) outs.insert(x);
                     for (int x : touts) if (x != t) outs.insert(x);
@@ -518,6 +544,18 @@ struct Analyzer {
                     else if (j != ts) { ok = false; break; }      // arms must agree on the join
                 }
                 if (ok && arms.size() >= 2) {
+                    // If only one arm is non-terminating and its sole successor `j` has npred(j)==1,
+                    // `j` is the next statement of that arm (not a join); let Seq(arm, j) run first
+                    // so we don't chop the arm in half ahead of the terminating else-arm.
+                    int non_term = 0;
+                    for (int t : arms) if (nsucc(t) > 0) ++non_term;
+                    if (!allow_late_term_ifthen && non_term == 1 && j >= 0 && npred(j) == 1)
+                        ok = false;
+                }
+                if (ok && arms.size() >= 2) {
+                    std::sort(arms.begin(), arms.end(), [&](int x, int y) {
+                        return region_min_block(x) < region_min_block(y);
+                    });
                     std::vector<int> parts; parts.push_back(n);
                     for (int t : arms) parts.push_back(t);
                     std::set<int> outs; if (j >= 0) outs.insert(j);
@@ -570,7 +608,9 @@ struct Analyzer {
                 int as_, bs_;
                 if (npred(a)==1 && npred(b)==1 && one_succ(a,as_) && one_succ(b,bs_) && as_==bs_
                     && a!=n && b!=n && as_!=a && as_!=b) {
-                    Region r; r.kind = RK::IfThenElse; r.head = n; r.parts = {n, a, b};
+                    int p0 = a, p1 = b;
+                    if (region_min_block(p1) < region_min_block(p0)) std::swap(p0, p1);
+                    Region r; r.kind = RK::IfThenElse; r.head = n; r.parts = {n, p0, p1};
                     int id = add(r); collapse({n,a,b}, id, {as_}); return true;
                 }
                 // IF-THEN: one arm private to n, either joining the other arm OR TERMINATING.
@@ -582,6 +622,9 @@ struct Analyzer {
                     int ts;
                     bool joins     = one_succ(t, ts) && ts == f;
                     bool terminates = (nsucc(t) == 0);
+                    if (!allow_late_term_ifthen && terminates && !joins && npred(f) == 1
+                        && region_min_block(t) > region_min_block(f))
+                        continue;
                     if (npred(t)==1 && (joins || terminates) && t!=n && f!=n) {
                         Region r; r.kind = RK::IfThen; r.head = n; r.parts = {n, t};
                         int id = add(r); collapse({n,t}, id, {f}); return true;
@@ -593,16 +636,20 @@ struct Analyzer {
                     bool at = (nsucc(a) == 0), bt = (nsucc(b) == 0);
                     bool aj = one_succ(a, as2), bj = one_succ(b, bs2);
                     if (npred(a)==1 && npred(b)==1 && a!=n && b!=n) {
+                        int p0 = a, p1 = b;
+                        if (region_min_block(p1) < region_min_block(p0)) std::swap(p0, p1);
                         if (at && bt) {                                   // both arms return
-                            Region r; r.kind = RK::IfThenElse; r.head = n; r.parts = {n,a,b};
+                            Region r; r.kind = RK::IfThenElse; r.head = n; r.parts = {n,p0,p1};
                             int id = add(r); collapse({n,a,b}, id, {}); return true;
                         }
-                        if (at && bj && bs2!=a && bs2!=b) {               // then returns, else joins
-                            Region r; r.kind = RK::IfThenElse; r.head = n; r.parts = {n,a,b};
+                        if (at && bj && bs2!=a && bs2!=b
+                            && (allow_late_term_ifthen || npred(bs2) != 1)) { // then returns, else joins
+                            Region r; r.kind = RK::IfThenElse; r.head = n; r.parts = {n,p0,p1};
                             int id = add(r); collapse({n,a,b}, id, {bs2}); return true;
                         }
-                        if (bt && aj && as2!=a && as2!=b) {               // else returns, then joins
-                            Region r; r.kind = RK::IfThenElse; r.head = n; r.parts = {n,a,b};
+                        if (bt && aj && as2!=a && as2!=b
+                            && (allow_late_term_ifthen || npred(as2) != 1)) { // else returns, then joins
+                            Region r; r.kind = RK::IfThenElse; r.head = n; r.parts = {n,p0,p1};
                             int id = add(r); collapse({n,a,b}, id, {as2}); return true;
                         }
                     }
@@ -618,6 +665,7 @@ struct Analyzer {
                 }
             }
         }
+        if (!allow_late_term_ifthen) return false;
         // PROPER REGION — a single-entry, single-exit ACYCLIC subgraph that matches no simple
         // template (a DAG with cross edges: `if a then X elseif b then X end` style sharing).
         // Muchnick calls these "proper regions" and gives them their own node kind rather than
@@ -948,7 +996,11 @@ struct Analyzer {
             auto it = succ.find(*live.begin());
             return it != succ.end() && it->second.count(*live.begin()) > 0;
         };
-        while ((live.size() > 1 || pending_self_loop()) && steps < 100000) { if (!step()) break; ++steps; }
+        const bool defer_late = !std::getenv("RENOVICE_NO_DEFER_LATE_TERM_IFTHEN");
+        while ((live.size() > 1 || pending_self_loop()) && steps < 100000) {
+            if (!step(!defer_late) && (!defer_late || !step(true))) break;
+            ++steps;
+        }
         return live.size() == 1;
     }
 };

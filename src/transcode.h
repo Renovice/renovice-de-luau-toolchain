@@ -799,10 +799,114 @@ inline CodeResult transcode_code(const luau::Proto& p,
 inline sp::MergeReport& last_shared_proto_report() { static sp::MergeReport report; return report; }
 
 // stock Luau module bytes -> DE 09 03 body bytes.  (assembly mirrors luau_to_de.transcode exactly)
+// Fold synthetic `Vector3(x, y, z)` constant-literal calls (emitted by ir.h for DE tag-7
+// vector constants) back into native `LOADK` + `C_VEC` so luau-compile -O1 does not emit
+// a spurious global `Vector3` lookup + CALL.
+inline void fold_vector3_literals(luau::Module& m) {
+    auto read_const_f32 = [](const luau::Proto& p, const luau::Insn& in, uint8_t reg, float& out) -> bool {
+        if (in.A != reg) return false;
+        const std::string nm = in.name();
+        if (nm == "LOADN") {
+            out = static_cast<float>(static_cast<int16_t>(in.B | (in.C << 8)));
+            return true;
+        }
+        if (nm == "LOADK") {
+            const uint32_t k = static_cast<uint32_t>(in.B | (in.C << 8));
+            if (k < p.consts.size() && p.consts[k].tag == luau::C_NUM) {
+                out = static_cast<float>(p.consts[k].num);
+                return true;
+            }
+        }
+        return false;
+    };
+
+    for (luau::Proto& p : m.protos) {
+        std::set<uint32_t> folded_imp_ks;
+        std::set<uint32_t> folded_str_ks;
+        std::vector<luau::Insn> rebuilt;
+        rebuilt.reserve(p.insns.size() + 8);
+        const size_t n = p.insns.size();
+        for (size_t i = 0; i < n; ++i) {
+            if (i + 4 < n
+                && std::string(p.insns[i].name()) == "GETIMPORT"
+                && p.insns[i].has_aux
+                && (p.insns[i].aux >> 30) == 1) {
+                const uint32_t id0 = (p.insns[i].aux >> 20) & 0x3FFu;
+                if (id0 < p.consts.size()
+                    && p.consts[id0].tag == luau::C_STR
+                    && luau::sstr(m, p.consts[id0].u) == "Vector3") {
+                    const uint8_t r = p.insns[i].A;
+                    float vx = 0.0f, vy = 0.0f, vz = 0.0f;
+                    const std::string call_nm = p.insns[i + 4].name();
+                    if (read_const_f32(p, p.insns[i + 1], static_cast<uint8_t>(r + 1), vx)
+                        && read_const_f32(p, p.insns[i + 2], static_cast<uint8_t>(r + 2), vy)
+                        && read_const_f32(p, p.insns[i + 3], static_cast<uint8_t>(r + 3), vz)
+                        && (call_nm == "CALL" || call_nm == "CALLFB")
+                        && p.insns[i + 4].A == r && p.insns[i + 4].B == 4 && p.insns[i + 4].C == 2) {
+                        const uint32_t imp_k = static_cast<uint32_t>(p.insns[i].B | (p.insns[i].C << 8));
+                        folded_imp_ks.insert(imp_k);
+                        folded_str_ks.insert(id0);
+                        luau::Const vc;
+                        vc.tag = luau::C_VEC;
+                        vc.vec[0] = vx; vc.vec[1] = vy; vc.vec[2] = vz; vc.vec[3] = 0.0f;
+                        const uint32_t kvec = static_cast<uint32_t>(p.consts.size());
+                        p.consts.push_back(vc);
+
+                        // Preserve exact Luau word count (luau_wpos) so all branch D offsets stay exact!
+                        int orig_words = 0;
+                        for (size_t j = 0; j <= 4; ++j)
+                            orig_words += p.insns[i + j].has_aux ? 2 : 1;
+
+                        luau::Insn lk{};
+                        lk.op = 5; // LOP_LOADK
+                        lk.A = r;
+                        lk.B = static_cast<uint8_t>(kvec & 0xFFu);
+                        lk.C = static_cast<uint8_t>((kvec >> 8) & 0xFFu);
+                        lk.has_aux = false;
+                        rebuilt.push_back(lk);
+                        for (int w = 1; w < orig_words; ++w) {
+                            luau::Insn nop{};
+                            nop.op = 0; // LOP_NOP (1 word)
+                            rebuilt.push_back(nop);
+                        }
+                        i += 4;
+                        continue;
+                    }
+                }
+            }
+            rebuilt.push_back(p.insns[i]);
+        }
+        if (folded_imp_ks.empty() && folded_str_ks.empty()) continue;
+        p.insns.swap(rebuilt);
+        // Neutralize now-unreferenced Vector3 import/string constants so no dead global hash leaks.
+        std::set<uint32_t> still_used;
+        for (const luau::Insn& in : p.insns) {
+            const std::string nm = in.name();
+            if (nm == "GETIMPORT" && in.has_aux) {
+                still_used.insert(static_cast<uint32_t>(in.B | (in.C << 8)));
+                const uint32_t cnt = in.aux >> 30;
+                if (cnt >= 1) still_used.insert((in.aux >> 20) & 0x3FFu);
+                if (cnt >= 2) still_used.insert((in.aux >> 10) & 0x3FFu);
+                if (cnt >= 3) still_used.insert(in.aux & 0x3FFu);
+            } else if (nm == "LOADK" || nm == "DUPTABLE" || nm == "DUPCLOSURE") {
+                still_used.insert(static_cast<uint32_t>(in.B | (in.C << 8)));
+            } else if (nm == "GETGLOBAL" || nm == "SETGLOBAL" || nm == "GETTABLEKS"
+                    || nm == "SETTABLEKS" || nm == "NAMECALL" || nm == "LOADKX") {
+                still_used.insert(in.aux);
+            }
+        }
+        for (uint32_t k : folded_imp_ks)
+            if (!still_used.count(k) && k < p.consts.size()) p.consts[k].tag = luau::C_NIL;
+        for (uint32_t k : folded_str_ks)
+            if (!still_used.count(k) && k < p.consts.size()) p.consts[k].tag = luau::C_NIL;
+    }
+}
+
 inline std::string transcode(const std::string& luau_bytes,
                              const std::set<std::string>& hashed_globals = {},
                              const std::set<std::string>& hashed_fields = {}) {
     luau::Module m = luau::read(luau_bytes);
+    fold_vector3_literals(m);
     // Literals the decompiler marked as copies of one shared stock prototype (shared_protos.h).
     last_shared_proto_report() = sp::merge_shared_protos(m, sp::shared_proto_lines());
     std::vector<std::string> pool;
