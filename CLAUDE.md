@@ -1,3 +1,11 @@
+> **BRANCH & CERTIFICATION GUARDRAIL (2026-12-06):**
+> Always verify `git branch --show-current` is `main` (and `HEAD` >= `8d3e38f`) before modifying or
+> measuring `de-luau-toolchain`. **`main` (`8d3e38f`) is ALREADY 100.00% (`5,481 / 5,481`) certified**
+> on U44 `2026.10.22.13.12` across `decompile`, `recompile`, `CONST-ID`, `CFG-ID` (`83,666 / 83,666`
+> prototypes), and `DATAFLOW-ID` (see `RESEARCH/DECOMPILER_TAIL_BATCH4_2026-12-02.md` and workspace
+> `Documentation/00-Start-Here/Current-State.md`). Never work off old `campaign/*` or `agent/*`
+> branches, and use the fast Rust gate runner `tools/u44-gate-rs` (`--mode all --dataflow`).
+>
 > **END GOAL (user, 2026-10-09):** make the decompiler 99-100% accurate across the CURRENT build's
 > corpus, failure class by failure class (measured by CONST-ID + CFG-ID against the original
 > bytecode, plus a dataflow check for what CFG-ID cannot see). No per-script VERIFIED/UNVERIFIED
