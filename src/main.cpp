@@ -312,7 +312,8 @@ static int cmd_recompile(int argc, char** argv) {
     std::string de_body;
     try {
         de_body = tc::transcode(bc, hashed_globals, hashed_fields);
-        if (de::active_namehash_seed == 0x768e5ed0u) de_body = de::change_build_profile(de_body, true);
+        if (de::active_namehash_seed == de::NAMEHASH_SEED_U45) de_body = de::change_build_profile_u45(de_body, true);
+        else if (de::active_namehash_seed == de::NAMEHASH_SEED_U44) de_body = de::change_build_profile(de_body, true);
     }
     catch (const std::exception& e) { std::fprintf(stderr, "[derecomp] transcode error: %s\n", e.what()); return 1; }
     // sanity: the emitted body must re-parse as a valid DE container (offline load check)
@@ -1467,22 +1468,31 @@ static bool reg_in_aux(uint8_t op){ return op==0x37||op==0x27||op==0x21||op==0x1
 // one: a U44 hash that happens to equal an unrelated U43 hash would otherwise render a wrong name
 // that recompiles to a different U44 hash. Legacy (U43) modes never set these.
 static bool g_input_profile_u44 = false;
+static bool g_input_profile_u45 = false;
 // Input-profile routing (de::input_profile_routing_enabled). A U44 entry point that is given a
 // module valid ONLY under the U43 opcode numbering decompiles it through its own profile: no opcode
 // lowering, names through the namebase under the U43 seed, and the same raw-hash source contract
-// (seed declaration + hash-class metadata) with the U43 seed. g_raw_hash_names marks that contract
-// independent of the opcode profile; g_source_seed is the seed the source declares.
+// (seed declaration + hash-class metadata) with the U43 seed. A 0e 03 container routes through the
+// U45 profile (u45_to_u43 opcodes, 0e -> 09 in-memory lowering, seed aed008b8). g_raw_hash_names
+// marks that contract independent of the opcode profile; g_source_seed is the seed the source declares.
 static bool g_input_profile_routed_u43 = false;
 static bool g_raw_hash_names = false;
 static uint32_t g_source_seed = de::NAMEHASH_SEED_U44;
-// Select the profile of a U44 entry point's input. Must run before the namebase is loaded.
+// Select the profile of a U44/U45 entry point's input. Must run before the namebase is loaded.
 static void select_u44_entry_profile(const std::string& path) {
     g_input_profile_u44 = true;
+    g_input_profile_u45 = false;
     g_input_profile_routed_u43 = false;
     g_source_seed = de::NAMEHASH_SEED_U44;
-    if (!de::input_profile_routing_enabled()) return;
     try {
         const std::string bytes = read_file(path);
+        if (bytes.size() >= 2 && (uint8_t)bytes[0] == 0x0e && (uint8_t)bytes[1] == 0x03) {
+            g_input_profile_u44 = false;
+            g_input_profile_u45 = true;
+            g_source_seed = de::NAMEHASH_SEED_U45;
+            return;
+        }
+        if (!de::input_profile_routing_enabled()) return;
         if (bytes.empty() || !de::is_u43_only_profile(de::walk(bytes))) return;
     } catch (const std::exception&) { return; }   // container errors are reported by the walk later
     g_input_profile_u44 = false;
@@ -1511,7 +1521,24 @@ static std::string g_input_profile_failure;
 static std::string read_de_input(const std::string& path) {
     g_input_profile_failure.clear();
     std::string bytes = read_file(path);
-    if (!g_input_profile_u44 || bytes.empty()) return bytes;
+    if (bytes.empty()) return bytes;
+    if (g_input_profile_u45 || (bytes.size() >= 2 && (uint8_t)bytes[0] == 0x0e && (uint8_t)bytes[1] == 0x03)) {
+        try {
+            const de::Module module = de::walk(bytes);
+            const std::string as_u45 = de::profile_walk_problem_for(module, 45);
+            if (!as_u45.empty()) {
+                g_input_profile_failure = "input is invalid U45 bytecode (U45 walk: " + as_u45 + ")";
+                std::fprintf(stderr, "u45 input profile: %s\n", g_input_profile_failure.c_str());
+                return std::string();
+            }
+            return de::change_build_profile_u45(bytes, false);
+        } catch (const std::exception& e) {
+            g_input_profile_failure = std::string("u45 input profile: ") + e.what();
+            std::fprintf(stderr, "u45 input profile: %s\n", e.what());
+            return std::string();
+        }
+    }
+    if (!g_input_profile_u44) return bytes;
     if (!std::getenv("RENOVICE_NO_INPUT_PROFILE_CHECK")) {
         try {
             const de::Module module = de::walk(bytes);
@@ -1835,6 +1862,7 @@ static void ir_load_namebase() {
     if (g_nb.loaded) return;
     std::string t = read_file(exe_dir() + "\\..\\data\\namebase_merged.tsv");
     if (t.empty()) t = read_file("data/namebase_merged.tsv");
+    if (g_input_profile_u45) { ir_load_seeded_namebase(t, de::NAMEHASH_SEED_U45); return; }
     if (g_input_profile_u44) { ir_load_seeded_namebase(t, de::NAMEHASH_SEED_U44); return; }
     // A routed U43 module uses the same raw-hash contract under its own seed.
     if (g_input_profile_routed_u43) { ir_load_seeded_namebase(t, de::NAMEHASH_SEED_2026_06_19); return; }
@@ -3082,10 +3110,43 @@ int main(int argc, char** argv) {
         de::raw_source_hashes = true;
         return cmd_recompile(argc, argv);
     }
-    if (mode == "decompile-mod-u44" && argc >= 3) return cmd_decompile_mod_u44(argc, argv);
-    if (mode == "semantic-ir-render-module-u44" && argc >= 4)
+    if (mode == "recompile-u45" && argc >= 4) {
+        if (argc >= 5) {
+            std::ifstream map(long_path(argv[4]));
+            if (!map) { std::fprintf(stderr, "profile: cannot read source alias map\n"); return 1; }
+            std::uint32_t old_hash, new_hash;
+            while (map >> std::hex >> old_hash >> new_hash) {
+                const auto existing = de::source_aliases.find(old_hash);
+                if (existing != de::source_aliases.end() && existing->second != new_hash) {
+                    std::fprintf(stderr, "profile: ambiguous source alias\n"); return 1;
+                }
+                de::source_aliases[old_hash] = new_hash;
+            }
+            if (!map.eof()) { std::fprintf(stderr, "profile: invalid source alias map\n"); return 1; }
+        }
+        de::active_namehash_seed = de::NAMEHASH_SEED_U45;
+        if (de::input_profile_routing_enabled() && argc < 5) {
+            uint32_t declared = 0;
+            bool has_declaration = false;
+            try { has_declaration = tc::parse_name_hash_seed_directive(read_file(argv[2]), declared); }
+            catch (const std::exception&) {}
+            if (has_declaration && declared == de::NAMEHASH_SEED_2026_06_19) {
+                de::active_namehash_seed = de::NAMEHASH_SEED_2026_06_19;
+                std::printf("[derecomp] source declares the U43 name-hash seed %08x: built in the U43 profile\n",
+                            declared);
+            }
+        }
+        return cmd_recompile(argc, argv);
+    }
+    if (mode == "recompile-u45-raw" && argc >= 4) {
+        de::active_namehash_seed = de::NAMEHASH_SEED_U45;
+        de::raw_source_hashes = true;
+        return cmd_recompile(argc, argv);
+    }
+    if ((mode == "decompile-mod-u44" || mode == "decompile-mod-u45") && argc >= 3) return cmd_decompile_mod_u44(argc, argv);
+    if ((mode == "semantic-ir-render-module-u44" || mode == "semantic-ir-render-module-u45") && argc >= 4)
         return cmd_semantic_ir_render_module_u44(argc, argv);
-    if (mode == "ir-u44" && argc >= 3) { select_u44_entry_profile(argv[2]); return cmd_ir(argc, argv); }
+    if ((mode == "ir-u44" || mode == "ir-u45") && argc >= 3) { select_u44_entry_profile(argv[2]); return cmd_ir(argc, argv); }
     if (mode == "const-identity" && argc >= 4) return cmd_const_identity(argc, argv);
     // All three identity gates in one process (fold selection; output = the three reports in order).
     if (mode == "identity-all" && argc >= 4) {

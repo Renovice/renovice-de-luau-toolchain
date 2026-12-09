@@ -14,6 +14,7 @@ namespace de {
 
 static const uint32_t NAMEHASH_SEED_2026_06_19 = 0x7E5AF8E9u;
 static const uint32_t NAMEHASH_SEED_U44 = 0x768E5ED0u;           // build 2026.09.24.13.29 (44.x)
+static const uint32_t NAMEHASH_SEED_U45 = 0xAED008B8u;           // build 2026.12.08.23.26 (45.x)
 
 inline std::map<uint32_t, uint32_t> source_aliases;
 inline uint32_t active_namehash_seed = NAMEHASH_SEED_2026_06_19;

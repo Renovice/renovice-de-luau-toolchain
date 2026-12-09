@@ -1091,7 +1091,7 @@ static int cmd_dataflow_identity(int argc, char** argv) {
     int dump = -1;
     for (int argument = 4; argument < argc; ++argument) {
         const std::string text = argv[argument];
-        if (text == "--u44") u44 = true;
+        if (text == "--u44" || text == "--u45") u44 = true;
         else if (text.compare(0, 7, "--dump=") == 0) dump = std::atoi(text.c_str() + 7);
     }
     {   // input-profile routing: a U43-only stock module is gated under its own profile

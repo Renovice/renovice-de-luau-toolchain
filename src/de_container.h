@@ -61,8 +61,13 @@ struct Proto {
     std::vector<uint32_t> kids;                            // child proto indices, in order
 };
 
+inline bool is_de_container(const std::string& b) {
+    return b.size() >= 2 && ((uint8_t)b[0] == 0x09 || (uint8_t)b[0] == 0x0e) && (uint8_t)b[1] == 0x03;
+}
+
 struct Module {
-    std::string prefix;                                    // 09 03 + pool + name-table + nps  (raw)
+    uint8_t version = 0x09;                                // 0x09 (U43/U44) or 0x0e (U45)
+    std::string prefix;                                    // [09|0e] 03 + pool + name-table + nps  (raw)
     int nps = 0;
     std::vector<Proto> protos;
     std::string trailer;                                   // root-index varint + tail  (raw)
@@ -116,7 +121,8 @@ inline void parse_consts(const std::string& b, size_t o, uint32_t& sizek_out, st
 // post-const region: [nsub vi][nsub*kid vi][linedefined vi][srcname vi][g1 lineinfo?][g2 locvars/upvals?]
 // Only the END offset matters (we keep the bytes as a raw span). Bounds-hardened like parse_postconst.
 inline size_t parse_postconst(const std::string& b, size_t cend, int sizecode,
-                              std::vector<uint32_t>* out_kids = nullptr) {
+                              std::vector<uint32_t>* out_kids = nullptr,
+                              uint8_t version = 0x09, uint8_t flags = 0) {
     size_t n = b.size(), o = cend;
     auto clamp = [&](size_t x) { return x < n ? x : n; };
     try {
@@ -146,6 +152,17 @@ inline size_t parse_postconst(const std::string& b, size_t cend, int sizecode,
             for (uint64_t k = 0; k < nloc; ++k) { if (o >= n) return n; rd_vi(b, o); rd_vi(b, o); rd_vi(b, o); o += 1; }
             if (o < n) { uint64_t nup = rd_vi(b, o); for (uint64_t k = 0; k < nup; ++k) { if (o >= n) return n; rd_vi(b, o); } }
         }
+        if (version >= 0x0b && o < n) {
+            uint64_t cnt11 = rd_vi(b, o);
+            for (uint64_t k = 0; k < cnt11; ++k) {
+                if (o >= n) return n;
+                ++o;                                        // 1 tag byte
+                rd_vi(b, o);                                // 1 varint
+            }
+        }
+        if (version >= 0x0c && (flags & 0x08u) != 0 && o < n) {
+            rd_vi(b, o);
+        }
     } catch (const std::exception&) {
         return clamp(o);
     }
@@ -154,7 +171,7 @@ inline size_t parse_postconst(const std::string& b, size_t cend, int sizecode,
 
 // pool + name-table flag + nps; return byte offset just past nps (start of first proto).
 inline void parse_pool_and_nps(const std::string& b, size_t& pool_nps_end, int& nps_out) {
-    if (b.size() < 2 || (uint8_t)b[0] != 0x09 || (uint8_t)b[1] != 0x03) throw std::runtime_error("not a 09 03 container");
+    if (!is_de_container(b)) throw std::runtime_error("not a 09 03 or 0e 03 container");
     size_t o = 2;
     uint64_t nstr = rd_vi(b, o);
     for (uint64_t i = 0; i < nstr; ++i) {
@@ -174,10 +191,19 @@ inline Module walk(const std::string& b) {
     Module m;
     size_t pool_nps_end; int nps;
     parse_pool_and_nps(b, pool_nps_end, nps);
+    m.version = (uint8_t)b[0];
     m.prefix = b.substr(0, pool_nps_end);
     m.nps = nps;
     size_t o = pool_nps_end;
     for (int i = 0; i < nps; ++i) {
+        size_t proto_end = 0;
+        bool has_proto_end = false;
+        if (m.version >= 0x0c) {
+            uint64_t plen = rd_vi(b, o);
+            if (plen > b.size() - o) throw std::runtime_error("proto length past end at proto " + std::to_string(i));
+            proto_end = o + (size_t)plen;
+            has_proto_end = true;
+        }
         Proto p; p.h0 = o;
         size_t co, blen; int sc;
         if (!header_at(b, o, co, blen, sc)) throw std::runtime_error("bad header at proto " + std::to_string(i));
@@ -187,7 +213,9 @@ inline Module walk(const std::string& b) {
         size_t cbase = co + blen, cend;
         parse_consts(b, cbase, p.sizek, p.consts, cend);
         p.consts_span = b.substr(cbase, cend - cbase);
-        size_t end = parse_postconst(b, cend, sc, &p.kids);
+        const uint8_t flags = p.hdr.size() >= 5 ? (uint8_t)p.hdr[4] : 0;
+        size_t end = parse_postconst(b, cend, sc, &p.kids, m.version, flags);
+        if (has_proto_end) end = proto_end;
         p.post = b.substr(cend, end - cend);
         p.end = end;
         m.protos.push_back(std::move(p));
@@ -215,17 +243,38 @@ inline std::string enc_consts(uint32_t sizek, const std::vector<Const>& consts) 
     return out;
 }
 
-// full body: prefix + per-proto(hdr | code | reconstructed consts | post) + trailer.
+// full body: prefix + per-proto([plen vi if >=0x0c] | hdr | code | reconstructed consts | post) + trailer.
 inline std::string encode(const Module& m) {
     std::string out = m.prefix;
+    if (!out.empty()) out[0] = (char)m.version;
     for (const Proto& p : m.protos) {
-        out += p.hdr;
-        out += p.code;
-        out += enc_consts(p.sizek, p.consts);
-        out += p.post;
+        std::string body = p.hdr + p.code + enc_consts(p.sizek, p.consts) + p.post;
+        if (m.version >= 0x0c) out += enc_vi((uint64_t)body.size());
+        out += body;
     }
     out += m.trailer;
     return out;
+}
+
+inline void upgrade_container_to_0e(Module& m) {
+    if (m.version == 0x0e) return;
+    m.version = 0x0e;
+    if (!m.prefix.empty()) m.prefix[0] = (char)0x0e;
+    for (Proto& p : m.protos) {
+        p.post.push_back('\x00');                           // version >= 0x0b: cnt11 = 0
+        if (p.hdr.size() >= 5 && ((uint8_t)p.hdr[4] & 0x08u) != 0)
+            p.post.push_back('\x00');                       // version >= 0x0c flags & 0x08 varint = 0
+    }
+}
+
+inline void downgrade_container_to_09(Module& m) {
+    if (m.version == 0x09) return;
+    m.version = 0x09;
+    if (!m.prefix.empty()) m.prefix[0] = (char)0x09;
+    for (Proto& p : m.protos) {
+        const size_t base_end = parse_postconst(p.post, 0, p.sc, nullptr, 0x09, 0);
+        if (base_end < p.post.size()) p.post.resize(base_end);
+    }
 }
 
 } // namespace de

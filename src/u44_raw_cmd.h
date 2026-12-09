@@ -673,9 +673,10 @@ static bool const_identity_load(const std::string& path, bool u44, std::vector<C
                 result.strings.insert(c.idx >= 1 && c.idx <= pool.size() ? pool[c.idx - 1] : std::string());
             }
         }
+        const int op_profile = module.version == 0x0e ? 45 : (u44 ? 44 : 43);
         for (size_t offset = 0; offset + 4 <= proto.code.size();) {
             const uint8_t raw = (uint8_t)proto.code[offset];
-            const uint8_t op = renovice::bytecode::canonical_opcode(raw, u44);
+            const uint8_t op = renovice::bytecode::canonical_opcode_for_profile(raw, op_profile);
             const size_t width = renovice::bytecode::canonical_has_aux(op) ? 8 : 4;
             if (offset + width > proto.code.size()) { failure = path + ": truncated instruction"; return false; }
             uint32_t word = 0, aux = 0;
@@ -723,7 +724,7 @@ static std::string const_identity_list(const Container& values, size_t limit = 1
 static int cmd_const_identity(int argc, char** argv) {
     bool u44 = false;
     for (int argument = 4; argument < argc; ++argument)
-        if (std::string(argv[argument]) == "--u44") u44 = true;
+        if (std::string(argv[argument]) == "--u44" || std::string(argv[argument]) == "--u45") u44 = true;
     {   // input-profile routing: a U43-only stock module is gated under its own profile
         std::string profile_note;
         const std::string mismatch = de::resolve_gate_profile(read_file(argv[2]), read_file(argv[3]), u44, profile_note);

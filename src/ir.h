@@ -27,7 +27,7 @@ namespace ir {
 // ---------------------------------------------------------------------------------------------
 inline std::vector<std::string> parse_pool(const std::string& b) {
     std::vector<std::string> out;
-    if (b.size() < 2 || (uint8_t)b[0] != 0x09 || (uint8_t)b[1] != 0x03) return out;
+    if (!de::is_de_container(b)) return out;
     size_t o = 2;
     uint64_t nstr = de::rd_vi(b, o);
     out.reserve((size_t)nstr);
