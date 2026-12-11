@@ -1589,7 +1589,8 @@ struct Emitter {
             for (size_t si = 0; si < bo.stmts.size(); ++si) {
                 ex::Stmt& set = bo.stmts[si];
                 if (set.k != ex::SK::Assign || !set.lhs || set.lhs->k != ex::EK::Upval
-                    || !set.rhs || set.rhs->k != ex::EK::Reg || set.insn < 0) continue;
+                    || !set.rhs || set.rhs->k != ex::EK::Reg || set.insn < 0
+                    || suppress_insns.count(set.insn)) continue;
                 const int target = set.lhs->idx;
                 auto first = first_upval_use.find(target);
                 if (first == first_upval_use.end() || first->second > set.insn) continue;
@@ -1739,6 +1740,222 @@ struct Emitter {
                 if (std::getenv("RENOVICE_SETUPVAL_FOLD_TRACE"))
                     std::fprintf(stderr, "SETUPVAL_FOLD pidx=%d pc=%d upval=%d chain=%zu\n",
                                  pidx, set.insn, target, chain.size());
+            }
+            // UPVALUE ORDER FOLD — MULTI-RESULT CALL (2026-12-11). Same upvalue numbering
+            // rule for `u0, u1 = f(..., u1)` where `CALL` writes multiple result registers
+            // and immediately following `SETUPVAL`s store one or more of them into upvalues.
+            for (size_t si = 0; si < bo.stmts.size(); ++si) {
+                ex::Stmt& call_stmt = bo.stmts[si];
+                if (call_stmt.k != ex::SK::Assign || !call_stmt.rhs
+                    || (call_stmt.rhs->k != ex::EK::Call && call_stmt.rhs->k != ex::EK::Method)
+                    || call_stmt.call_targets.size() < 2 || call_stmt.insn < 0
+                    || folded_into_setupval.count(si)
+                    || suppress_insns.count(call_stmt.insn)
+                    || n.chain_setup_insns.count(call_stmt.insn)) continue;
+                std::set<int> target_regs_seen;
+                bool distinct_targets = true;
+                for (int tr : call_stmt.call_targets)
+                    if (!target_regs_seen.insert(tr).second) { distinct_targets = false; break; }
+                if (!distinct_targets) continue;
+
+                std::vector<size_t> setup_stmts;
+                std::map<size_t, int> slot_to_upval;
+                std::vector<std::pair<int, int>> matched_upvals; // (upval_idx, setup_insn)
+                size_t next_slot = 0;
+                for (size_t sj = si + 1; sj < bo.stmts.size(); ++sj) {
+                    const ex::Stmt& u = bo.stmts[sj];
+                    if (u.k != ex::SK::Assign || !u.lhs || u.lhs->k != ex::EK::Upval
+                        || !u.rhs || u.rhs->k != ex::EK::Reg || u.insn < 0
+                        || folded_into_setupval.count(sj)
+                        || suppress_insns.count(u.insn)
+                        || n.chain_setup_insns.count(u.insn)) break;
+                    size_t found_slot = call_stmt.call_targets.size();
+                    for (size_t q = next_slot; q < call_stmt.call_targets.size(); ++q) {
+                        if (call_stmt.call_targets[q] == u.rhs->reg) { found_slot = q; break; }
+                    }
+                    if (found_slot >= call_stmt.call_targets.size()) break;
+                    slot_to_upval[found_slot] = u.lhs->idx;
+                    setup_stmts.push_back(sj);
+                    matched_upvals.push_back({u.lhs->idx, u.insn});
+                    next_slot = found_slot + 1;
+                }
+                if (setup_stmts.empty()) continue;
+
+                const int last_insn = bo.stmts[setup_stmts.back()].insn;
+                bool slots_dead = true;
+                for (const auto& kv : slot_to_upval)
+                    if (!register_dead_after(last_insn, call_stmt.call_targets[kv.first])) {
+                        slots_dead = false; break;
+                    }
+                if (!slots_dead) continue;
+
+                std::vector<int> call_reads;
+                regs_read(call_stmt.rhs, call_reads);
+                std::set<int> needed(call_reads.begin(), call_reads.end());
+                std::vector<size_t> chain;
+                for (size_t k = si; k-- > 0;) {
+                    const ex::Stmt& t = bo.stmts[k];
+                    if (t.k != ex::SK::Assign || !t.lhs || t.lhs->k != ex::EK::Reg || !t.rhs
+                        || !needed.count(t.lhs->reg) || folded_into_setupval.count(k)
+                        || suppress_insns.count(t.insn) || n.chain_setup_insns.count(t.insn)) break;
+                    needed.erase(t.lhs->reg);
+                    std::vector<int> reads; regs_read(t.rhs, reads);
+                    needed.insert(reads.begin(), reads.end());
+                    chain.push_back(k);
+                }
+                std::reverse(chain.begin(), chain.end());
+
+                // Collect any upvalues already referenced directly inside call_stmt.rhs.
+                std::vector<int> rhs_upvals;
+                std::function<void(const ex::EP&)> collect_upvals = [&](const ex::EP& e) {
+                    if (!e) return;
+                    if (e->k == ex::EK::Upval) rhs_upvals.push_back(e->idx);
+                    collect_upvals(e->a); collect_upvals(e->b); collect_upvals(e->c);
+                    for (const auto& item : e->list) collect_upvals(item);
+                    for (const auto& key : e->keys) collect_upvals(key);
+                };
+                collect_upvals(call_stmt.rhs);
+
+                const int earliest_pc = chain.empty() ? call_stmt.insn : bo.stmts[chain.front()].insn;
+                bool reorders = false;
+                for (const auto& mu : matched_upvals) {
+                    const int target = mu.first;
+                    const int set_pc = mu.second;
+                    auto first = first_upval_use.find(target);
+                    if (first == first_upval_use.end() || first->second != set_pc) continue;
+                    if (first->second < earliest_pc) continue;
+                    for (size_t k : chain) {
+                        const int pc = bo.stmts[k].insn;
+                        if (pc >= 0 && pc < set_pc) {
+                            const ir::IInsn& in = ip->code[(size_t)pc];
+                            if (in.op == 0x13 && (int)in.B > target
+                                && first_upval_use[(int)in.B] == pc) reorders = true;
+                        }
+                    }
+                    for (int u : rhs_upvals) {
+                        if (u > target) {
+                            auto fu = first_upval_use.find(u);
+                            if (fu != first_upval_use.end() && fu->second >= n.first && fu->second < set_pc)
+                                reorders = true;
+                        }
+                    }
+                    if (reorders) break;
+                }
+                if (!reorders) continue;
+
+                // Per-value exactness check across chain + call_stmt.rhs reads.
+                std::set<int> unfolded_target_regs;
+                for (size_t q = 0; q < call_stmt.call_targets.size(); ++q)
+                    if (!slot_to_upval.count(q)) unfolded_target_regs.insert(call_stmt.call_targets[q]);
+
+                bool exact = true;
+                std::map<int, int> pending;
+                for (size_t k : chain) {
+                    std::vector<int> reads; regs_read(bo.stmts[k].rhs, reads);
+                    for (int r : reads) {
+                        auto it = pending.find(r);
+                        if (it != pending.end() && ++it->second > 1) exact = false;
+                    }
+                    const int defined = bo.stmts[k].lhs->reg;
+                    auto it = pending.find(defined);
+                    if (it != pending.end() && it->second != 1) exact = false;
+                    pending[defined] = 0;
+                }
+                for (int r : call_reads) {
+                    auto it = pending.find(r);
+                    if (it != pending.end() && ++it->second > 1) exact = false;
+                }
+                for (const auto& v : pending) {
+                    if (v.second != 1) { exact = false; break; }
+                    if (!unfolded_target_regs.count(v.first) && !register_dead_after(last_insn, v.first)) {
+                        exact = false; break;
+                    }
+                }
+                if (!exact) continue;
+
+                std::map<int, ex::EP> value;
+                std::function<ex::EP(const ex::EP&)> substitute = [&](const ex::EP& e) -> ex::EP {
+                    if (!e) return e;
+                    if (e->k == ex::EK::Reg) {
+                        auto known = value.find(e->reg);
+                        return known != value.end() ? known->second : e;
+                    }
+                    ex::EP copy = std::make_shared<ex::Expr>(*e);
+                    copy->a = substitute(e->a); copy->b = substitute(e->b); copy->c = substitute(e->c);
+                    for (auto& item : copy->list) item = substitute(item);
+                    for (auto& key : copy->keys) key = substitute(key);
+                    if ((copy->k == ex::EK::Call || copy->k == ex::EK::Method) && !copy->list.empty()) {
+                        ex::EP& last = copy->list.back();
+                        if (last && (last->k == ex::EK::Call || last->k == ex::EK::Method)
+                            && !last->multret && last->nres == 1) {
+                            ex::EP group = ex::mk(ex::EK::Group);
+                            group->a = last;
+                            last = group;
+                        }
+                    }
+                    if (copy->k == ex::EK::Field && copy->a && copy->a->k == ex::EK::Global
+                        && !std::getenv("RENOVICE_NO_IMPORT_CHAIN_GUARD")) {
+                        copy->k = ex::EK::Index;
+                        copy->b = ex::mkconst("\"" + copy->text + "\"");
+                        copy->text.clear();
+                    }
+                    return copy;
+                };
+                std::map<const ex::Expr*, int> origin;
+                for (size_t k : chain) {
+                    const int pc = bo.stmts[k].insn;
+                    ex::EP folded_value = substitute(bo.stmts[k].rhs);
+                    origin[folded_value.get()] = pc;
+                    value[bo.stmts[k].lhs->reg] = folded_value;
+                }
+                ex::EP folded_rhs = substitute(call_stmt.rhs);
+                std::vector<int> order;
+                bool order_known = true;
+                std::function<void(const ex::EP&)> walk = [&](const ex::EP& e) {
+                    if (!e || !order_known) return;
+                    switch (e->k) {
+                        case ex::EK::Call: case ex::EK::Method:
+                            walk(e->a);
+                            for (const auto& item : e->list) walk(item);
+                            break;
+                        case ex::EK::Bin: case ex::EK::Index:
+                            walk(e->a); walk(e->b); break;
+                        case ex::EK::Un: case ex::EK::Field: case ex::EK::Group:
+                            walk(e->a); break;
+                        case ex::EK::Concat:
+                            for (const auto& item : e->list) walk(item);
+                            break;
+                        case ex::EK::Const: case ex::EK::Reg: case ex::EK::Upval: case ex::EK::Global:
+                            break;
+                        default:
+                            order_known = false; return;
+                    }
+                    auto tagged = origin.find(e.get());
+                    if (tagged != origin.end()) order.push_back(tagged->second);
+                };
+                walk(folded_rhs);
+                for (size_t q = 1; q < order.size(); ++q)
+                    if (order[q] <= order[q - 1]) order_known = false;
+                if (!order_known || order.size() != origin.size()) {
+                    value.clear();
+                    continue;
+                }
+                std::string targets;
+                for (size_t q = 0; q < call_stmt.call_targets.size(); ++q) {
+                    if (q > 0) targets += ", ";
+                    auto sit = slot_to_upval.find(q);
+                    if (sit != slot_to_upval.end())
+                        targets += "u" + std::to_string(sit->second);
+                    else
+                        targets += "v" + std::to_string(call_stmt.call_targets[q]);
+                }
+                call_stmt.lhs = ex::mkconst(targets);
+                call_stmt.rhs = folded_rhs;
+                folded_into_setupval.insert(chain.begin(), chain.end());
+                folded_into_setupval.insert(setup_stmts.begin(), setup_stmts.end());
+                if (std::getenv("RENOVICE_SETUPVAL_FOLD_TRACE"))
+                    std::fprintf(stderr, "SETUPVAL_MULTI_FOLD pidx=%d pc=%d setups=%zu chain=%zu\n",
+                                 pidx, call_stmt.insn, setup_stmts.size(), chain.size());
             }
         }
         int dead_not_src = -1;
@@ -2095,6 +2312,411 @@ struct Emitter {
                 out += ind(depth) + hdr + "\n" + ind(depth + 1) + "break\n" + ind(depth) + "end\n";
             }
         }
+    }
+
+    // UPVALUE ORDER FOLD — IF-EXPRESSION DIAMOND -> SETUPVAL (2026-12-11).
+    // Recognizes `u = if <cond> then <e1> else <e2>` when a two-arm diamond computes
+    // a single register in each arm, converges on a join block whose first instruction is
+    // `SETUPVAL U_target <- R_dest` (first reference to U_target in the proto), and the
+    // condition or either arm introduces a higher-numbered upvalue (`u > target`) first.
+    // Strictly gated on upvalue-order inversion, single-use exactness, and evaluation order.
+    bool try_prepare_setupval_if_expr(int head_blk, int then_blk, int else_blk, bool negate,
+                                      int& out_join_blk, std::string& out_stmt,
+                                      std::vector<int>& out_suppress) {
+        if (std::getenv("RENOVICE_NO_SETUPVAL_FOLD")) return false;
+        if (!g || !ip) return false;
+        const int nb = (int)g->n.size();
+        if (head_blk < 0 || head_blk >= nb || then_blk < 0 || then_blk >= nb
+            || else_blk < 0 || else_blk >= nb || then_blk == else_blk
+            || head_blk == then_blk || head_blk == else_blk) return false;
+
+        const st::Node& hn = g->n[head_blk];
+        if (!hn.is_branch || hn.is_uncond || hn.is_return || !hn.chain.empty()
+            || hn.branch_predicate || !hn.chain_expr_setup.empty()
+            || !renderable_cond(head_blk)) return false;
+        const int cond_pc = hn.last;
+        if (cond_pc < 0 || cond_pc >= (int)ip->code.size()) return false;
+        int dead_not_tmp = -1;
+        if (dead_not_before_branch(&hn, cond_pc, dead_not_tmp)) return false;
+        const ir::IInsn& cond_in = ip->code[(size_t)cond_pc];
+        switch (cond_in.op) {
+            case 0x4b: case 0x18: case 0x37: case 0x27: case 0x21: case 0x1c:
+            case 0x23: case 0x33: case 0x3a: case 0x34: case 0x20: case 0x41:
+                break;
+            default:
+                return false;
+        }
+
+        auto unique_succ = [&](int blk) -> int {
+            const st::Node& bn = g->n[blk];
+            if (bn.is_return) return -1;
+            if (bn.succ_true >= 0 && bn.succ_false >= 0)
+                return bn.succ_true == bn.succ_false ? bn.succ_true : -1;
+            return bn.succ_true >= 0 ? bn.succ_true : bn.succ_false;
+        };
+        auto unique_preds = [&](int blk) -> std::set<int> {
+            std::set<int> ps;
+            for (int p : g->n[blk].preds) ps.insert(p);
+            return ps;
+        };
+        if (unique_preds(then_blk) != std::set<int>{head_blk}) return false;
+        if (unique_preds(else_blk) != std::set<int>{head_blk}) return false;
+        const int join_blk = unique_succ(then_blk);
+        if (join_blk < 0 || join_blk >= nb || unique_succ(else_blk) != join_blk) return false;
+        if (join_blk == head_blk || join_blk == then_blk || join_blk == else_blk) return false;
+        if (unique_preds(join_blk) != std::set<int>{then_blk, else_blk}) return false;
+
+        const st::Node& jn = g->n[join_blk];
+        const int set_pc = jn.first;
+        if (set_pc < 0 || set_pc >= (int)ip->code.size()) return false;
+        const ir::IInsn& set_in = ip->code[(size_t)set_pc];
+        if (set_in.op != 0x53 || suppress_insns.count(set_pc)) return false;
+        const int target = (int)set_in.B;
+        const int dest_reg = (int)set_in.A;
+
+        auto register_dead_after_in_blk = [&](int blk, int insn, int reg) -> bool {
+            if (!register_liveness_ready) {
+                register_liveness = lv::analyze(*ip, *g);
+                register_liveness_ready = true;
+            }
+            if (!register_liveness.known || !register_liveness.converged
+                || blk < 0 || blk >= (int)register_liveness.live_out.size())
+                return false;
+            std::set<int> live = register_liveness.live_out[blk];
+            const int last_pc = g->n[blk].last;
+            for (int q = last_pc; q > insn && q < (int)ip->code.size(); --q) {
+                std::set<int> uses, defs;
+                if (!lv::register_effects(*ip, ip->code[(size_t)q], uses, defs)) return false;
+                for (int v : defs) live.erase(v);
+                live.insert(uses.begin(), uses.end());
+            }
+            return !live.count(reg);
+        };
+        if (!register_dead_after_in_blk(join_blk, set_pc, dest_reg)) return false;
+
+        std::map<int, int> first_upval_use;
+        for (int pc = 0; pc < (int)ip->code.size(); ++pc) {
+            const ir::IInsn& in = ip->code[(size_t)pc];
+            if (in.op == 0x13 || in.op == 0x53) first_upval_use.emplace((int)in.B, pc);
+        }
+        auto fu_target = first_upval_use.find(target);
+        if (fu_target == first_upval_use.end() || fu_target->second != set_pc) return false;
+
+        std::function<void(const ex::EP&, std::vector<int>&)> regs_read =
+            [&](const ex::EP& e, std::vector<int>& out_regs) {
+                if (!e) return;
+                if (e->k == ex::EK::Reg) out_regs.push_back(e->reg);
+                regs_read(e->a, out_regs); regs_read(e->b, out_regs); regs_read(e->c, out_regs);
+                for (const auto& item : e->list) regs_read(item, out_regs);
+                for (const auto& key : e->keys) regs_read(key, out_regs);
+            };
+
+        auto make_subst = [](const std::map<int, ex::EP>& val_map) {
+            std::function<ex::EP(const ex::EP&)> sub = [&](const ex::EP& e) -> ex::EP {
+                if (!e) return e;
+                if (e->k == ex::EK::Reg) {
+                    auto known = val_map.find(e->reg);
+                    return known != val_map.end() ? known->second : e;
+                }
+                ex::EP copy = std::make_shared<ex::Expr>(*e);
+                copy->a = sub(e->a); copy->b = sub(e->b); copy->c = sub(e->c);
+                for (auto& item : copy->list) item = sub(item);
+                for (auto& key : copy->keys) key = sub(key);
+                if ((copy->k == ex::EK::Call || copy->k == ex::EK::Method) && !copy->list.empty()) {
+                    ex::EP& last = copy->list.back();
+                    if (last && (last->k == ex::EK::Call || last->k == ex::EK::Method)
+                        && !last->multret && last->nres == 1) {
+                        ex::EP group = ex::mk(ex::EK::Group);
+                        group->a = last;
+                        last = group;
+                    }
+                }
+                if (copy->k == ex::EK::Field && copy->a && copy->a->k == ex::EK::Global
+                    && !std::getenv("RENOVICE_NO_IMPORT_CHAIN_GUARD")) {
+                    copy->k = ex::EK::Index;
+                    copy->b = ex::mkconst("\"" + copy->text + "\"");
+                    copy->text.clear();
+                }
+                return copy;
+            };
+            return sub;
+        };
+
+        auto check_walk_order = [](const std::vector<ex::EP>& roots,
+                                   const std::map<const ex::Expr*, int>& origin) -> bool {
+            std::vector<int> order;
+            bool order_known = true;
+            std::function<void(const ex::EP&)> walk = [&](const ex::EP& e) {
+                if (!e || !order_known) return;
+                switch (e->k) {
+                    case ex::EK::Call: case ex::EK::Method:
+                        walk(e->a);
+                        for (const auto& item : e->list) walk(item);
+                        break;
+                    case ex::EK::Bin: case ex::EK::Index:
+                        walk(e->a); walk(e->b); break;
+                    case ex::EK::Un: case ex::EK::Field: case ex::EK::Group:
+                        walk(e->a); break;
+                    case ex::EK::Concat:
+                        for (const auto& item : e->list) walk(item);
+                        break;
+                    case ex::EK::Const: case ex::EK::Reg: case ex::EK::Upval: case ex::EK::Global:
+                        break;
+                    default:
+                        order_known = false; return;
+                }
+                auto tagged = origin.find(e.get());
+                if (tagged != origin.end()) order.push_back(tagged->second);
+            };
+            for (const auto& r : roots) walk(r);
+            for (size_t q = 1; q < order.size(); ++q)
+                if (order[q] <= order[q - 1]) order_known = false;
+            return order_known && order.size() == origin.size();
+        };
+
+        auto fold_single_expr_block = [&](int arm_blk, ex::EP& out_expr) -> bool {
+            const st::Node& bn = g->n[arm_blk];
+            ex::ProtoOut po; ex::BlockOut bo; bo.first = bn.first; bo.last = bn.last;
+            ex::reconstruct_block(*ip, bn.first, bn.last, po, bo);
+            std::vector<size_t> assigns;
+            for (size_t i = 0; i < bo.stmts.size(); ++i) {
+                const ex::Stmt& s = bo.stmts[i];
+                if (suppress_insns.count(s.insn) || bn.chain_setup_insns.count(s.insn)) continue;
+                if (s.k == ex::SK::Branch && i + 1 == bo.stmts.size()) continue;
+                if (s.k != ex::SK::Assign || !s.lhs || s.lhs->k != ex::EK::Reg || !s.rhs || s.insn < 0)
+                    return false;
+                assigns.push_back(i);
+            }
+            if (assigns.empty()) return false;
+            const size_t last_idx = assigns.back();
+            if (bo.stmts[last_idx].lhs->reg != dest_reg) return false;
+
+            std::map<int, int> pending;
+            for (size_t q = 0; q + 1 < assigns.size(); ++q) {
+                const ex::Stmt& s = bo.stmts[assigns[q]];
+                std::vector<int> reads; regs_read(s.rhs, reads);
+                for (int r : reads) {
+                    auto it = pending.find(r);
+                    if (it != pending.end() && ++it->second > 1) return false;
+                }
+                const int def = s.lhs->reg;
+                auto it = pending.find(def);
+                if (it != pending.end() && it->second != 1) return false;
+                pending[def] = 0;
+            }
+            {
+                std::vector<int> reads; regs_read(bo.stmts[last_idx].rhs, reads);
+                for (int r : reads) {
+                    auto it = pending.find(r);
+                    if (it != pending.end() && ++it->second > 1) return false;
+                }
+            }
+            for (const auto& v : pending)
+                if (v.second != 1 || !register_dead_after_in_blk(join_blk, set_pc, v.first))
+                    return false;
+
+            std::map<int, ex::EP> value;
+            std::map<const ex::Expr*, int> origin;
+            auto sub = make_subst(value);
+            for (size_t q = 0; q + 1 < assigns.size(); ++q) {
+                const ex::Stmt& s = bo.stmts[assigns[q]];
+                ex::EP fv = sub(s.rhs);
+                origin[fv.get()] = s.insn;
+                value[s.lhs->reg] = fv;
+            }
+            ex::EP final_expr = sub(bo.stmts[last_idx].rhs);
+            origin[final_expr.get()] = bo.stmts[last_idx].insn;
+            if (!check_walk_order({final_expr}, origin)) return false;
+            out_expr = final_expr;
+            return true;
+        };
+
+        ex::EP then_expr, else_expr;
+        if (!fold_single_expr_block(then_blk, then_expr)) return false;
+        if (!fold_single_expr_block(else_blk, else_expr)) return false;
+
+        // Reconstruct any contiguous temporary chain in head_blk feeding cond_in's operand(s).
+        const bool two_reg_cmp = (cond_in.op == 0x37 || cond_in.op == 0x27 || cond_in.op == 0x21
+                                  || cond_in.op == 0x1c || cond_in.op == 0x23 || cond_in.op == 0x33);
+        const bool swap_eval = two_reg_cmp && cmp_eval_rhs_first(&hn, cond_pc, cond_in.A, (int)cond_in.aux);
+        std::vector<int> cond_regs;
+        if (two_reg_cmp) {
+            if (swap_eval) { cond_regs.push_back((int)cond_in.aux); cond_regs.push_back((int)cond_in.A); }
+            else { cond_regs.push_back((int)cond_in.A); cond_regs.push_back((int)cond_in.aux); }
+        } else {
+            cond_regs.push_back((int)cond_in.A);
+        }
+
+        ex::ProtoOut po_h; ex::BlockOut bo_h; bo_h.first = hn.first; bo_h.last = hn.last;
+        ex::reconstruct_block(*ip, hn.first, hn.last, po_h, bo_h);
+        size_t cond_end = bo_h.stmts.size();
+        if (cond_end > 0 && bo_h.stmts[cond_end - 1].k == ex::SK::Branch
+            && bo_h.stmts[cond_end - 1].insn == cond_pc) --cond_end;
+
+        std::set<int> needed(cond_regs.begin(), cond_regs.end());
+        std::vector<size_t> cond_chain;
+        for (size_t k = cond_end; k-- > 0;) {
+            const ex::Stmt& t = bo_h.stmts[k];
+            if (t.k != ex::SK::Assign || !t.lhs || t.lhs->k != ex::EK::Reg || !t.rhs || t.insn < 0
+                || !needed.count(t.lhs->reg) || suppress_insns.count(t.insn)
+                || hn.chain_setup_insns.count(t.insn)) break;
+            needed.erase(t.lhs->reg);
+            std::vector<int> reads; regs_read(t.rhs, reads);
+            needed.insert(reads.begin(), reads.end());
+            cond_chain.push_back(k);
+        }
+        std::reverse(cond_chain.begin(), cond_chain.end());
+
+        std::map<int, ex::EP> cond_val;
+        std::vector<int> cond_suppress;
+        if (!cond_chain.empty()) {
+            bool exact = true;
+            std::map<int, int> pending;
+            for (size_t k : cond_chain) {
+                std::vector<int> reads; regs_read(bo_h.stmts[k].rhs, reads);
+                for (int r : reads) {
+                    auto it = pending.find(r);
+                    if (it != pending.end() && ++it->second > 1) exact = false;
+                }
+                const int def = bo_h.stmts[k].lhs->reg;
+                auto it = pending.find(def);
+                if (it != pending.end() && it->second != 1) exact = false;
+                pending[def] = 0;
+            }
+            for (int r : cond_regs) {
+                auto it = pending.find(r);
+                if (it != pending.end() && ++it->second > 1) exact = false;
+            }
+            for (const auto& v : pending)
+                if (v.second != 1 || !register_dead_after_in_blk(head_blk, cond_pc, v.first))
+                    exact = false;
+            if (exact) {
+                std::map<const ex::Expr*, int> origin;
+                auto sub = make_subst(cond_val);
+                for (size_t k : cond_chain) {
+                    const ex::Stmt& s = bo_h.stmts[k];
+                    ex::EP fv = sub(s.rhs);
+                    origin[fv.get()] = s.insn;
+                    cond_val[s.lhs->reg] = fv;
+                }
+                std::vector<ex::EP> roots;
+                for (int r : cond_regs) {
+                    auto it = cond_val.find(r);
+                    if (it != cond_val.end()) roots.push_back(it->second);
+                }
+                if (check_walk_order(roots, origin)) {
+                    for (size_t k : cond_chain) cond_suppress.push_back(bo_h.stmts[k].insn);
+                } else {
+                    cond_val.clear();
+                }
+            }
+        }
+
+        // Strict upvalue-order inversion gate: require a higher-numbered upvalue (> target)
+        // to have its first reference inside the folded condition or either arm.
+        const st::Node& tn = g->n[then_blk];
+        const st::Node& en = g->n[else_blk];
+        bool reorders = false;
+        auto check_pc_reorders = [&](int pc) {
+            if (pc < 0 || pc >= (int)ip->code.size()) return;
+            const ir::IInsn& in = ip->code[(size_t)pc];
+            if (in.op == 0x13 && (int)in.B > target) {
+                auto fu = first_upval_use.find((int)in.B);
+                if (fu != first_upval_use.end() && fu->second == pc) reorders = true;
+            }
+        };
+        for (int pc : cond_suppress) check_pc_reorders(pc);
+        for (int pc = tn.first; pc <= tn.last; ++pc) check_pc_reorders(pc);
+        for (int pc = en.first; pc <= en.last; ++pc) check_pc_reorders(pc);
+        if (!reorders) return false;
+
+        auto render_cond_op = [&](int reg) -> std::string {
+            auto it = cond_val.find(reg);
+            if (it != cond_val.end()) {
+                const ex::EK k = it->second->k;
+                const std::string t = ex::render(it->second);
+                return (k == ex::EK::Bin || k == ex::EK::Un || k == ex::EK::IfElse)
+                    ? "(" + t + ")" : t;
+            }
+            return cond_reg(&hn, cond_pc, reg);
+        };
+
+        auto render_cond_expr = [&](bool neg) -> std::string {
+            auto CR = [&](int reg) { return render_cond_op(reg); };
+            if (!neg) {
+                switch (cond_in.op) {
+                    case 0x4b: return CR(cond_in.A);
+                    case 0x18: return "not " + CR(cond_in.A);
+                    case 0x37: return swap_eval ? (CR((int)cond_in.aux) + " == " + CR(cond_in.A))
+                                                : (CR(cond_in.A) + " == " + CR((int)cond_in.aux));
+                    case 0x27: return swap_eval ? (CR((int)cond_in.aux) + " ~= " + CR(cond_in.A))
+                                                : (CR(cond_in.A) + " ~= " + CR((int)cond_in.aux));
+                    case 0x21: return swap_eval ? (CR((int)cond_in.aux) + " > "  + CR(cond_in.A))
+                                                : (CR(cond_in.A) + " < "  + CR((int)cond_in.aux));
+                    case 0x1c: return std::getenv("RENOVICE_EXACT_ORDERED_PREDICATES")
+                        ? (swap_eval ? ("not (" + CR((int)cond_in.aux) + " > " + CR(cond_in.A) + ")")
+                                     : ("not (" + CR(cond_in.A) + " < " + CR((int)cond_in.aux) + ")"))
+                        : CR((int)cond_in.aux) + " <= " + CR(cond_in.A);
+                    case 0x23: return swap_eval ? (CR((int)cond_in.aux) + " >= " + CR(cond_in.A))
+                                                : (CR(cond_in.A) + " <= " + CR((int)cond_in.aux));
+                    case 0x33: return std::getenv("RENOVICE_EXACT_ORDERED_PREDICATES")
+                        ? (swap_eval ? ("not (" + CR((int)cond_in.aux) + " >= " + CR(cond_in.A) + ")")
+                                     : ("not (" + CR(cond_in.A) + " <= " + CR((int)cond_in.aux) + ")"))
+                        : CR((int)cond_in.aux) + " < " + CR(cond_in.A);
+                    case 0x3a: return CR(cond_in.A) + ((cond_in.aux & 0x80000000u) ? " ~= nil" : " == nil");
+                    case 0x34: return CR(cond_in.A) + ((cond_in.aux & 0x80000000u) ? " ~= " : " == ")
+                                      + ((cond_in.aux & 1) ? "true" : "false");
+                    case 0x20: case 0x41: {
+                        int k = (int)(cond_in.aux & 0x7fffffffu);
+                        std::string kv = (k >= 0 && k < (int)ip->consts.size())
+                                         ? ir::value_text(ip->consts[k]) : "nil";
+                        return CR(cond_in.A) + ((cond_in.aux & 0x80000000u) ? " ~= " : " == ") + kv;
+                    }
+                    default: return "true";
+                }
+            } else {
+                switch (cond_in.op) {
+                    case 0x4b: return "not " + CR(cond_in.A);
+                    case 0x18: return CR(cond_in.A);
+                    case 0x37: return swap_eval ? (CR((int)cond_in.aux) + " ~= " + CR(cond_in.A))
+                                                : (CR(cond_in.A) + " ~= " + CR((int)cond_in.aux));
+                    case 0x27: return swap_eval ? (CR((int)cond_in.aux) + " == " + CR(cond_in.A))
+                                                : (CR(cond_in.A) + " == " + CR((int)cond_in.aux));
+                    case 0x21: return std::getenv("RENOVICE_EXACT_ORDERED_PREDICATES")
+                        ? (swap_eval ? ("not (" + CR((int)cond_in.aux) + " > " + CR(cond_in.A) + ")")
+                                     : ("not (" + CR(cond_in.A) + " < " + CR((int)cond_in.aux) + ")"))
+                        : CR((int)cond_in.aux) + " <= " + CR(cond_in.A);
+                    case 0x1c: return swap_eval ? (CR((int)cond_in.aux) + " > "  + CR(cond_in.A))
+                                                : (CR(cond_in.A) + " < "  + CR((int)cond_in.aux));
+                    case 0x23: return std::getenv("RENOVICE_EXACT_ORDERED_PREDICATES")
+                        ? (swap_eval ? ("not (" + CR((int)cond_in.aux) + " >= " + CR(cond_in.A) + ")")
+                                     : ("not (" + CR(cond_in.A) + " <= " + CR((int)cond_in.aux) + ")"))
+                        : CR((int)cond_in.aux) + " < " + CR(cond_in.A);
+                    case 0x33: return swap_eval ? (CR((int)cond_in.aux) + " >= " + CR(cond_in.A))
+                                                : (CR(cond_in.A) + " <= " + CR((int)cond_in.aux));
+                    case 0x3a: return CR(cond_in.A) + ((cond_in.aux & 0x80000000u) ? " == nil" : " ~= nil");
+                    case 0x34: return CR(cond_in.A) + ((cond_in.aux & 0x80000000u) ? " == " : " ~= ")
+                                      + ((cond_in.aux & 1) ? "true" : "false");
+                    case 0x20: case 0x41: {
+                        int k = (int)(cond_in.aux & 0x7fffffffu);
+                        std::string kv = (k >= 0 && k < (int)ip->consts.size())
+                                         ? ir::value_text(ip->consts[k]) : "nil";
+                        return CR(cond_in.A) + ((cond_in.aux & 0x80000000u) ? " == " : " ~= ") + kv;
+                    }
+                    default: return "true";
+                }
+            }
+        };
+
+        out_join_blk = join_blk;
+        out_stmt = "u" + std::to_string(target) + " = if " + render_cond_expr(negate)
+                 + " then " + ex::render(then_expr) + " else " + ex::render(else_expr);
+        out_suppress = cond_suppress;
+        out_suppress.push_back(set_pc);
+        if (std::getenv("RENOVICE_SETUPVAL_FOLD_TRACE"))
+            std::fprintf(stderr, "SETUPVAL_IF_EXPR pidx=%d head=%d then=%d else=%d join=%d upval=%d\n",
+                         pidx, head_blk, then_blk, else_blk, join_blk, target);
+        return true;
     }
 
     void emit_region(int id, int depth) {
@@ -5058,6 +5680,50 @@ emit_conditional_region:
                         }
                     }
 inexact_selector_fallback:
+                    if (!planning && r.kind == sa::RK::IfThenElse && arms.size() == 2
+                        && A->regions[arms[0]].kind == sa::RK::Basic
+                        && A->regions[arms[1]].kind == sa::RK::Basic) {
+                        int decision_blk = hb;
+                        if (!std::getenv("RENOVICE_NO_IFTHEN_TAIL_DECISION")
+                            && A->regions[head].kind != sa::RK::Basic) {
+                            std::vector<int> decision_blocks; collect_blocks(head, decision_blocks);
+                            std::set<int> decision_set(decision_blocks.begin(), decision_blocks.end());
+                            std::set<int> arm_heads;
+                            for (int a : arms) arm_heads.insert(head_block(a));
+                            int decision = -1, decisions = 0;
+                            for (int b : decision_blocks) {
+                                if (b < 0 || b >= (int)g->n.size()) continue;
+                                const st::Node& bn = g->n[b];
+                                if (arm_heads.count(bn.succ_true) || arm_heads.count(bn.succ_false)) {
+                                    decision = b; ++decisions;
+                                }
+                            }
+                            if (decisions == 1 && decision != hb && renderable_cond(decision)
+                                && !decision_set.count(g->n[decision].succ_true)
+                                && !decision_set.count(g->n[decision].succ_false))
+                                decision_blk = decision;
+                        }
+                        int b0 = head_block(arms[0]), b1 = head_block(arms[1]);
+                        if (b0 > b1) std::swap(b0, b1);
+                        if (decision_blk >= 0 && decision_blk < (int)g->n.size()) {
+                            const bool fold_negate = (b0 == g->n[decision_blk].succ_false);
+                            int join_blk = -1;
+                            std::string stmt_line;
+                            std::vector<int> sup;
+                            if (try_prepare_setupval_if_expr(decision_blk, b0, b1, fold_negate,
+                                                             join_blk, stmt_line, sup)) {
+                                for (int pc : sup) suppress_insns.insert(pc);
+                                for (int arm_b : {b0, b1}) {
+                                    const st::Node& an = g->n[arm_b];
+                                    for (int i = an.first; i <= an.last && i < (int)ip->code.size(); ++i)
+                                        if (ip->code[i].A > maxreg) maxreg = ip->code[i].A;
+                                }
+                                emit_region(head, depth);
+                                out += ind(depth) + stmt_line + "\n";
+                                break;
+                            }
+                        }
+                    }
                     emit_region(head, depth);
                     // COMPOSITE-HEAD DECISION (conditions campaign 2026-10-09). The IfThen rules admit
                     // any head region n, so the arm is chosen by the head's block that branches into
@@ -11570,6 +12236,40 @@ inexact_selector_fallback:
             while (then_last > i + 1 && lines[then_last - 1].empty()) --then_last;
             if (then_last <= i + 1 || indent_of(lines[then_last - 1]) != indent + 2
                 || direct_terminal(lines[then_last - 1].substr(indent + 2)))
+                continue;
+
+            // Preserve a single shared return when both arms contain only pure
+            // local-register copies / nil loads (MOVE / LOADNIL, epsilon in CFG-ID).
+            // Splitting the shared return duplicates RETURN into two distinct nodes,
+            // breaking CFG-ID S3 folding and Dataflow-ID liveness on truthiness tests.
+            auto is_local_slot = [](const std::string& s) {
+                if (s.size() >= 2 && s[0] == 'v') {
+                    for (size_t k = 1; k < s.size(); ++k)
+                        if (!std::isdigit((unsigned char)s[k])) return false;
+                    return true;
+                }
+                if (s.rfind("__renovice_for_", 0) == 0) {
+                    for (char ch : s)
+                        if (!(std::isalnum((unsigned char)ch) || ch == '_')) return false;
+                    return true;
+                }
+                return false;
+            };
+            auto epsilon_arm = [&](size_t from, size_t to) {
+                for (size_t q = from; q < to; ++q) {
+                    if (lines[q].empty()) continue;
+                    if (indent_of(lines[q]) != indent + 2) return false;
+                    const std::string text = lines[q].substr(indent + 2);
+                    const size_t eq = text.find(" = ");
+                    if (eq == std::string::npos) return false;
+                    const std::string lhs = text.substr(0, eq);
+                    const std::string rhs = text.substr(eq + 3);
+                    if (!is_local_slot(lhs) || (!is_local_slot(rhs) && rhs != "nil"))
+                        return false;
+                }
+                return true;
+            };
+            if (epsilon_arm(i + 1, alternate) && epsilon_arm(alternate + 1, close))
                 continue;
 
             if (std::getenv("RENOVICE_CANONDBG"))
@@ -19914,6 +20614,45 @@ inexact_selector_fallback:
                 }
             }
 
+            {
+                const st::Node& cand = g->n[start];
+                if (cand.is_branch && !cand.is_uncond && !cand.is_return
+                    && cand.succ_true >= 0 && cand.succ_false >= 0
+                    && cand.succ_true != cand.succ_false) {
+                    const int first = std::min(cand.succ_true, cand.succ_false);
+                    const int second = std::max(cand.succ_true, cand.succ_false);
+                    if (first != stop && first != terminal && second != stop && second != terminal
+                        && in_render_domain(domain, first) && in_render_domain(domain, second)
+                        && !emitted.count(first) && !emitted.count(second)
+                        && !authoritative_loop_bodies.count(first)
+                        && !authoritative_loop_bodies.count(second)) {
+                        int join_blk = -1;
+                        std::string stmt_line;
+                        std::vector<int> sup;
+                        if (try_prepare_setupval_if_expr(start, first, second,
+                                                         first == cand.succ_false,
+                                                         join_blk, stmt_line, sup)
+                            && !emitted.count(join_blk)
+                            && (join_blk == stop || join_blk == terminal
+                                || in_render_domain(domain, join_blk))) {
+                            for (int pc : sup) suppress_insns.insert(pc);
+                            for (int arm_b : {first, second}) {
+                                const st::Node& an = g->n[arm_b];
+                                for (int i = an.first; i <= an.last && i < (int)ip->code.size(); ++i)
+                                    if (ip->code[i].A > maxreg) maxreg = ip->code[i].A;
+                            }
+                            emit_block(start, indent);
+                            emitted.insert(start);
+                            emitted.insert(first);
+                            emitted.insert(second);
+                            out += ind(indent) + stmt_line + "\n";
+                            return join_blk == stop || join_blk == terminal
+                                || emit_cfg(join_blk, stop, terminal, domain, indent);
+                        }
+                    }
+                }
+            }
+
             emit_block(start, indent);
             emitted.insert(start);
             const st::Node& node = g->n[start];
@@ -20709,9 +21448,11 @@ inexact_selector_fallback:
     static int root_scope_extra_locals(const std::string& text) {
         enum Kind { BLOCK, FUNC, REPEAT };
         std::vector<Kind> stack;
+        std::vector<int> delim_stack = {0};
         int pending_do = 0;
         int function_depth = 0;
         int count = 0;
+        bool expr_prefix = false;
         size_t i = 0;
         const size_t n = text.size();
         auto long_bracket = [&](size_t at, size_t& level) {
@@ -20756,6 +21497,7 @@ inexact_selector_fallback:
         };
         while (i < n) {
             const char c = text[i];
+            if (std::isspace((unsigned char)c)) { ++i; continue; }
             if (c == '-' && i + 1 < n && text[i + 1] == '-') {
                 size_t level = 0;
                 if (long_bracket(i + 2, level)) { i = skip_long(i + 2, level); continue; }
@@ -20767,11 +21509,14 @@ inexact_selector_fallback:
                 ++i;
                 while (i < n && text[i] != c) { if (text[i] == '\\') ++i; ++i; }
                 ++i;
+                expr_prefix = false;
                 continue;
             }
             if (c == '[') {
                 size_t level = 0;
-                if (long_bracket(i, level)) { i = skip_long(i, level); continue; }
+                if (long_bracket(i, level)) { i = skip_long(i, level); expr_prefix = false; continue; }
+                ++delim_stack.back();
+                expr_prefix = true;
                 ++i;
                 continue;
             }
@@ -20780,47 +21525,95 @@ inexact_selector_fallback:
                                  || ((text[i] == '+' || text[i] == '-')
                                      && (text[i - 1] == 'e' || text[i - 1] == 'E'))))
                     ++i;
+                expr_prefix = false;
                 continue;
             }
-            if (!ident_start(c)) { ++i; continue; }
-            // A name following `.` or `:` is a field/method, never a keyword.
+            if (!ident_start(c)) {
+                if (c == '(' || c == '{') { ++delim_stack.back(); expr_prefix = true; ++i; continue; }
+                if (c == ')' || c == '}' || c == ']') {
+                    if (delim_stack.back() == 0) return -1;
+                    --delim_stack.back();
+                    expr_prefix = false;
+                    ++i;
+                    continue;
+                }
+                if (c == '.' && i + 1 < n && text[i + 1] == '.') {
+                    if (i + 2 < n && text[i + 2] == '.') { expr_prefix = false; i += 3; }
+                    else { expr_prefix = true; i += 2; }
+                    continue;
+                }
+                expr_prefix = (c == '=' || c == ',' || c == '+' || c == '-' || c == '*' || c == '/'
+                               || c == '%' || c == '^' || c == '#' || c == '<' || c == '>' || c == '~');
+                ++i;
+                continue;
+            }
+            // A name following `.` (not `..`) or `:` is a field/method, never a keyword.
             size_t back = i;
             while (back > 0 && std::isspace((unsigned char)text[back - 1])) --back;
-            const bool member = back > 0 && (text[back - 1] == '.' || text[back - 1] == ':');
+            const bool concat = back >= 2 && text[back - 1] == '.' && text[back - 2] == '.';
+            const bool member = !concat && back > 0 && (text[back - 1] == '.' || text[back - 1] == ':');
             std::string word;
             const size_t next = read_ident(i, word);
-            if (member) { i = next; continue; }
+            if (member) { expr_prefix = false; i = next; continue; }
             if (word == "function") {
                 // `function<proto|captures>` is the emitter's closure placeholder (the literal is
-                // inlined later): it has no body and no `end` in this text.
-                if (next < n && text[next] == '<') { i = next; continue; }
-                stack.push_back(FUNC); ++function_depth;
+                // inlined later): skip through `>` so it neither opens a scope nor poisons expr_prefix.
+                if (next < n && text[next] == '<') {
+                    const size_t close = text.find('>', next + 1);
+                    if (close == std::string::npos) return -1;
+                    expr_prefix = false;
+                    i = close + 1;
+                    continue;
+                }
+                stack.push_back(FUNC); delim_stack.push_back(0); ++function_depth;
+                expr_prefix = false;
             }
-            else if (word == "if") stack.push_back(BLOCK);
+            else if (word == "if") {
+                if (delim_stack.back() == 0 && !expr_prefix) stack.push_back(BLOCK);
+                expr_prefix = true;
+            }
             else if (word == "while" || word == "for") {
                 if (word == "for" && function_depth == 0) count += count_names(next);
                 stack.push_back(BLOCK); ++pending_do;
+                expr_prefix = (word == "while");
             }
             else if (word == "do") {
                 if (pending_do > 0) --pending_do;
                 else stack.push_back(BLOCK);
+                expr_prefix = false;
             }
-            else if (word == "repeat") stack.push_back(REPEAT);
+            else if (word == "repeat") { stack.push_back(REPEAT); expr_prefix = false; }
             else if (word == "end" || word == "until") {
                 if (stack.empty()) return -1;
                 const Kind top = stack.back();
                 if ((word == "until") != (top == REPEAT)) return -1;
                 stack.pop_back();
-                if (top == FUNC) --function_depth;
+                if (top == FUNC) {
+                    if (delim_stack.size() <= 1 || delim_stack.back() != 0) return -1;
+                    delim_stack.pop_back();
+                    --function_depth;
+                }
+                expr_prefix = (word == "until");
             }
-            else if (word == "local" && function_depth == 0) {
-                std::string after;
-                read_ident(skip_space(next), after);
-                count += after == "function" ? 1 : count_names(next);
+            else if (word == "local") {
+                if (function_depth == 0) {
+                    std::string after;
+                    read_ident(skip_space(next), after);
+                    count += after == "function" ? 1 : count_names(next);
+                }
+                expr_prefix = false;
+            }
+            else if (word == "return" || word == "and" || word == "or" || word == "not"
+                     || word == "elseif" || word == "in") {
+                expr_prefix = true;
+            }
+            else {
+                expr_prefix = false;
             }
             i = next;
         }
-        return stack.empty() && pending_do == 0 ? count : -1;
+        return stack.empty() && pending_do == 0 && delim_stack.size() == 1 && delim_stack.back() == 0
+            ? count : -1;
     }
 
     std::string emit_function(const std::string& name) {

@@ -55,3 +55,36 @@ tools\u44-gate-rs\target\release\u44-gate-rs.exe --u45 --dataflow --jobs 12 --ou
 - Results measure first-pass stock-bytecode identity (`CONST-ID`, `CFG-ID`, `DATAFLOW-ID`) on U45.0.1 (`2026.12.09.13.55`) stock `.lua_B` modules only.
 - They do not claim original-container byte identity, multi-cycle fixed-point closure beyond first-pass, or live in-game gameplay proof for unmodified stock scripts.
 - All 5 remaining modules compile cleanly and pass `CONST-ID`, leaving `0.09%` (`5 / 5,752`) for a follow-up tail pass (`LOAD -> LOAD` table-origin pairing, `LotusUtilities` closure-param return guard, and `ProfileRedux` upvalue/table-index lockstep).
+
+---
+
+## 6. Final-5 Closure Addendum — Certified `5,752 / 5,752` (`100.00%`) Parity (2026-12-11)
+
+- **Certified Binary:** `bin/derecomp.exe` (SHA-256 `8CDC039D42B8E5A0B80930AD4D5958EAE3FB5E3ACC3BE0A1E9B7A35B6DBBD774`, `0` warnings / `0` errors, `8/8` built-in selftests PASS)
+- **Evidence Artifact:** `work/diagnostics/u45-01-gate-100pct.tsv` (`u44-gate-rs --u45 --dataflow --no-cache --jobs 12`, cold wall-clock `364.12 s`)
+
+### Hypotheses & General Fixes (`src/emit.h`)
+
+1. **Multi-result `CALL` -> `SETUPVAL` upvalue-order fold (`emit_block`):**
+   - *Root Cause:* `CaliberChicksGlitch` p8 (`v3, v2 = ImGuiBegin("Glitch Effects", v2)`) had `nres = 2` (`EK::Const` LHS), bypassing single-result `UPVALUE ORDER FOLD`, permuting `NEWCLOSURE` `CAPTURE` order in p15 (`LABEL LOAD -> LOAD`).
+   - *Fix:* Extended `UPVALUE ORDER FOLD` to handle multi-result `CALL`/`Method` followed by `SETUPVAL`s, strictly gated on exact upvalue-order inversion, single-use exactness, deadness after `last_insn`, and evaluation-order preservation.
+2. **`IfThenElse` expression diamond -> `SETUPVAL` upvalue-order fold (`try_prepare_setupval_if_expr`):**
+   - *Root Cause:* `Credits` p1 (`v6 = if v8 then 0 else v0[v5]`) and `ShawzinTest` p71 (`v56 = if v47 then 0.5 else 1`) emitted statement-form `if/else` before `SETUPVAL`, mentioning the higher-numbered condition/arm upvalues before the target upvalue and permuting `NEWCLOSURE` `CAPTURE` order in p14 / p205.
+   - *Fix:* Added `try_prepare_setupval_if_expr` on `Emitter` (hooked in both `emit_cfg` and `emit_region`), strictly gated on two-arm single-register diamond topology, dead destination register, upvalue-order inversion, single-use exactness, and evaluation order.
+3. **Epsilon-only shared-return arm preservation (`canonicalize_shared_return_branches`):**
+   - *Root Cause:* `LotusUtilities` p213 emitted `if v2 then v12 = v6 else v12 = v5 end; do return v12 end` (stock-faithful single shared `RETURN`), which `canonicalize_shared_return_branches` split into two `RETURN`s, breaking CFG-ID S3 folding and Dataflow-ID liveness (`LIVE CLOSURE +PARAM {P2}`).
+   - *Fix:* Skip splitting a shared return when both arms consist exclusively of pure local-slot epsilon assignments (`vA = vB` / `vA = nil`).
+4. **Luau `if`-expression awareness in `root_scope_extra_locals`:**
+   - *Root Cause:* `ProfileRedux` p229 (`198` locals) contained 7 Luau `if`-expressions inside a table constructor (no `end`), causing `root_scope_extra_locals` to push `BLOCK` and return `-1`, needlessly spilling all 198 locals into a table (`171` CFG/DF diffs).
+   - *Fix:* Track per-function `delim_stack` + `expr_prefix` and skip `function<...>` placeholders through `>` so `if`-expressions do not push `BLOCK`.
+
+### Final Certified Gate Results (`5,752 / 5,752` = `100.00%`, Cold `--no-cache`)
+
+| Gate | Pass / Total | Rate | Delta vs 99.91% | Regressions |
+| --- | --- | --- | --- | --- |
+| Decompile | `5,752 / 5,752` | `100.00%` | `0` | `0` |
+| Recompile (`recompile-u45`) | `5,752 / 5,752` | `100.00%` | `0` | `0` |
+| `CONST-ID` (against stock) | `5,752 / 5,752` | `100.00%` | `0` | `0` |
+| `CFG-ID` (against stock) | `5,752 / 5,752` | `100.00%` | `+5` | `0` |
+| `DATAFLOW-ID` (against stock) | `5,752 / 5,752` | `100.00%` | `+4` | `0` |
+| Failing any gate | `0 / 5,752` | `0.00%` | `-5` | `0` |
