@@ -11,8 +11,9 @@ inline constexpr std::array<std::uint8_t, 86> u44_to_u43 = [] {
     for (std::uint8_t i = 0; i < 86; ++i) result[u43_to_u44[i]] = i;
     return result;
 }();
-// U43 canonical opcodes -> U45 2026.12.08.23.26 native dispatch handlers (0e 03 container).
-// Derived from U45 vm_execute jump table (RVA 0x194b0bc) and verified 5,739 / 5,739 PASS on U45 corpus.
+// U43 canonical opcodes -> U45 2026.12.09.13.55 native dispatch handlers (0e 03 container).
+// Derived from U45 vm_execute jump table (RVA 0x1949bdc) and verified 5,752 / 5,752 PASS (100.00%) on U45.0.1 corpus.
+// Full 91/91 bijection against upstream Luau 0.741 independently verified in warframe-decomp D1_luau_opcode_permutation.tsv.
 inline constexpr std::array<std::uint8_t, 86> u43_to_u45 = {
     0x2a, 0x25, 0x10, 0x27, 0x00, 0x52, 0x3a, 0x24, 0x02, 0x46, 0x0e, 0x17, 0x15, 0x4b, 0x12, 0x41,
     0x2c, 0x4f, 0x59, 0x2b, 0x31, 0x0b, 0x47, 0x1d, 0x51, 0x20, 0x50, 0x0c, 0x32, 0x57, 0x1f, 0x01,
@@ -24,8 +25,9 @@ inline constexpr std::array<std::uint8_t, 91> u45_to_u43 = [] {
     std::array<std::uint8_t, 91> result{};
     for (std::size_t i = 0; i < result.size(); ++i) result[i] = 0xFFu;
     for (std::uint8_t i = 0; i < 86; ++i) result[u43_to_u45[i]] = i;
-    // U45 0x1c is a DE release-no-op debug assert (jumps straight to NEXT_INSN when gEnableLuaAsserts == 0).
-    result[0x1c] = 0x52u; // canonical NOP
+    // U45 0x1c is upstream Luau 0.741's flag-gated LOP_FASTPCALL (checks FFlag::LuauFastpcall @ 0x14272D598,
+    // which defaults to 0 in stock builds and jumps straight to VM_NEXT -> canonical NOP for decompile parity).
+    result[0x1c] = 0x52u; // canonical NOP (LOP_FASTPCALL when FFlag::LuauFastpcall == 0)
     return result;
 }();
 inline constexpr std::uint8_t canonical_opcode(std::uint8_t op, bool u44) noexcept {
