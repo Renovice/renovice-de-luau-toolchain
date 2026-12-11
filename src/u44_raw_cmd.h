@@ -200,10 +200,12 @@ static ScFoldScore sc_fold_score(const std::string& input, const std::string& so
                                  const std::string& bytecode_path) {
     ScFoldScore score;
     const std::string q = "\"";
-    sc_fold_run("recompile-u44 " + q + source_path + q + " " + q + bytecode_path + q);
+    const char* recompile_cmd = g_input_profile_u45 ? "recompile-u45 " : "recompile-u44 ";
+    const char* gate_flag = g_input_profile_u45 ? " --u45" : " --u44";
+    sc_fold_run(std::string(recompile_cmd) + q + source_path + q + " " + q + bytecode_path + q);
     if (!fs::exists(long_path(bytecode_path))) return score;
     score.built = true;
-    const std::string pair = q + input + q + " " + q + bytecode_path + q + " --u44";
+    const std::string pair = q + input + q + " " + q + bytecode_path + q + gate_flag;
     const std::string all = sc_fold_run("identity-all " + pair);
     const size_t con_at = all.find("CONST_IDENTITY");
     const size_t df_at = all.find("DATAFLOW_IDENTITY");
@@ -305,7 +307,8 @@ static int cmd_decompile_mod_u44(int argc, char** argv) {
                 const std::string out_path = std::string(stem) + (suspend ? ".base.luau" : ".narrow.luau");
                 _putenv(strict ? "RENOVICE_SC_EXPR_FOLD_STRICT=1" : "RENOVICE_SC_EXPR_FOLD_STRICT=");
                 _putenv(suspend ? "RENOVICE_NO_SC_EXPR_FOLD=1" : "RENOVICE_NO_SC_EXPR_FOLD=");
-                sc_fold_run("decompile-mod-u44 " + q + argv[2] + q + " " + q + out_path + q);
+                const char* decompile_cmd = g_input_profile_u45 ? "decompile-mod-u45 " : "decompile-mod-u44 ";
+                sc_fold_run(std::string(decompile_cmd) + q + argv[2] + q + " " + q + out_path + q);
                 _putenv("RENOVICE_SC_EXPR_FOLD_STRICT=");
                 _putenv("RENOVICE_NO_SC_EXPR_FOLD=");
                 return read_file(out_path);
@@ -351,7 +354,8 @@ static int cmd_decompile_mod_u44(int argc, char** argv) {
                     if (uses_fold) {
                         const std::string mix_src = std::string(stem) + ".mix.luau";
                         _putenv(("RENOVICE_SC_EXPR_FOLD_LEVELS=" + spec).c_str());
-                        sc_fold_run("decompile-mod-u44 " + q + argv[2] + q + " " + q + mix_src + q);
+                        const char* decompile_cmd = g_input_profile_u45 ? "decompile-mod-u45 " : "decompile-mod-u44 ";
+                        sc_fold_run(std::string(decompile_cmd) + q + argv[2] + q + " " + q + mix_src + q);
                         _putenv("RENOVICE_SC_EXPR_FOLD_LEVELS=");
                         const std::string mix = read_file(mix_src);
                         if (!mix.empty()) {
@@ -540,7 +544,8 @@ static int cmd_decompile_mod_u44(int argc, char** argv) {
                     parts.push_back(env.substr(at, e - at)); at = e + 1;
                 }
                 for (const std::string& part : parts) _putenv(part.c_str());
-                sc_fold_run("decompile-mod-u44 " + q + argv[2] + q + " " + q + inv_src + q);
+                const char* decompile_cmd = g_input_profile_u45 ? "decompile-mod-u45 " : "decompile-mod-u44 ";
+                sc_fold_run(std::string(decompile_cmd) + q + argv[2] + q + " " + q + inv_src + q);
                 for (const std::string& part : parts) _putenv((part.substr(0, part.find('=') + 1)).c_str());
                 _putenv("RENOVICE_INVERSE_PROTOS=");
                 _putenv("RENOVICE_INVERSE_EMIT=");
@@ -825,13 +830,14 @@ static int cmd_const_identity(int argc, char** argv) {
     std::map<std::string, size_t> field_diffs;
     try {
         const de::Module left = de::walk(read_file(argv[2])), right = de::walk(read_file(argv[3]));
+        const int op_profile = left.version == 0x0e ? 45 : (u44 ? 44 : 43);
         for (size_t index = 0; index < std::min(left.protos.size(), right.protos.size()); ++index) {
             const std::string& a = left.protos[index].code;
             const std::string& b = right.protos[index].code;
             if (a == b) { ++code_equal; continue; }
             if (a.size() != b.size()) { ++code_size_differs; continue; }
             for (size_t offset = 0; offset + 4 <= a.size();) {
-                const uint8_t op = renovice::bytecode::canonical_opcode((uint8_t)a[offset], u44);
+                const uint8_t op = renovice::bytecode::canonical_opcode_for_profile((uint8_t)a[offset], op_profile);
                 const size_t width = renovice::bytecode::canonical_has_aux(op) ? 8 : 4;
                 static const char* fields[8] = {"op", "A", "B", "C", "aux", "aux", "aux", "aux"};
                 for (size_t byte = 0; byte < width && offset + byte < a.size(); ++byte)

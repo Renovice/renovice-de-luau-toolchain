@@ -95,7 +95,7 @@ inline bool register_effects(const ir::IProto& ip, const ir::IInsn& in,
         case 0x35:                         // CAPTURE: B is a register for VAL and REF
             if (in.A != 2) use(in.B);
             break;
-        case 0x40: case 0x25: case 0x39: case 0x11:
+        case 0x40: case 0x25: case 0x39: case 0x11: case 0x52:
         case 0x19: case 0x10: case 0x0c: case 0x26: case 0x4a:
             break;                          // control/prologue/fastcall hints have no source value
         default: return false;

@@ -1033,13 +1033,99 @@ private:
     }
 
     // The value tested by JUMPIF/JUMPIFNOT as an if-expression condition.
-    EP test_cond(const ir::IInsn& in, int pc) {
+    EP test_cond(const ir::IInsn& in, int pc, bool taken_is_true = false) {
         EP v = read(in.A, pc);
         if (st.fail) return nullptr;
         if (cond_fast(v) || (v->k == EK::Un && v->text == "not")) { bad(F_COND, pc); return nullptr; }
-        if (in.op == 0x18) return v;                                   // JUMPIFNOT: `if v`
-        auto n = node(EK::Un); n->text = "not"; n->a = v;              // JUMPIF: `if not v`
+        const bool want_v = taken_is_true ? (in.op == 0x4b) : (in.op == 0x18);
+        if (want_v) return v;
+        auto n = node(EK::Un); n->text = "not"; n->a = v;
         return n;
+    }
+
+    static bool is_cond_branch_op(uint8_t op) {
+        return op == 0x4b || op == 0x18 || op == 0x37 || op == 0x27 || op == 0x21 || op == 0x1c
+            || op == 0x23 || op == 0x33 || op == 0x3a || op == 0x34 || op == 0x20 || op == 0x41;
+    }
+
+    // Compound condition (`and` / `or` / DNF `(a and b) or (c and d)`) inside a table-constructor
+    // `if <cond> then <x> else <y>`. Every branch in [pc .. then_pc - 1] targets either:
+    //   - `then_pc` (short-circuit `or`, taken = true),
+    //   - `else_pc` (short-circuit `and` in the final clause, fallthrough = true), or
+    //   - an intermediate clause boundary `t` (`bpc < t < then_pc`) where an earlier `and`-clause
+    //     skips to the next `or`-clause at `t` (fallthrough = true),
+    // with `ip.code[then_pc - 1]` jumping to `else_pc` and `ip.code[else_pc - 1]` jumping
+    // unconditionally to `end`. Returns `end` on success or -1 (restoring `st` cleanly).
+    int try_compound_ifelse(int pc, int e, int then_pc, int else_pc, int end) {
+        const State saved_st = st;
+        auto rollback = [&]() { st = saved_st; return -1; };
+        auto parse_branch_cond = [&](int bpc, bool taken_is_true) -> EP {
+            const ir::IInsn& bi = ip.code[(size_t)bpc];
+            const bool rtest = bi.op == 0x4b || bi.op == 0x18;
+            return rtest ? test_cond(bi, bpc, taken_is_true) : compare(bi, bpc, taken_is_true, true);
+        };
+        std::vector<EP> or_terms;
+        EP cur_and;
+        int cur = pc;
+        int clause_skip_target = -1; // expected next-clause pc if we're inside an `(a and b) or ...` clause
+        while (cur < then_pc) {
+            if (cur == clause_skip_target) clause_skip_target = -1;
+            int bpc = cur;
+            while (bpc < then_pc && !ip.code[(size_t)bpc].branch) {
+                const int nx = step(bpc, then_pc);
+                if (nx < 0 || st.fail) return rollback();
+                bpc = nx;
+            }
+            if (bpc >= then_pc) return rollback();
+            const ir::IInsn& bi = ip.code[(size_t)bpc];
+            if (!is_cond_branch_op(bi.op)) return rollback();
+            const bool to_then = bi.target == then_pc;
+            const bool to_else = bi.target == else_pc;
+            const bool to_next_clause = !to_then && !to_else && bi.target > bpc && bi.target < then_pc;
+            if (!to_then && !to_else && !to_next_clause) return rollback();
+            if (bpc == then_pc - 1 && !to_else) return rollback();
+            if (to_next_clause) {
+                if (clause_skip_target >= 0 && bi.target != clause_skip_target) return rollback();
+                clause_skip_target = bi.target;
+            }
+            if (to_then && clause_skip_target >= 0 && bpc + 1 != clause_skip_target) return rollback();
+            if (to_else && clause_skip_target >= 0) return rollback();
+            EP term = parse_branch_cond(bpc, to_then);
+            if (!term || st.fail) return rollback();
+            if (!cur_and) cur_and = term;
+            else {
+                auto a = node(EK::Bin); a->text = "and"; a->a = cur_and; a->b = term;
+                cur_and = a;
+            }
+            if (to_then) {
+                or_terms.push_back(cur_and);
+                cur_and = nullptr;
+                clause_skip_target = -1;
+            }
+            cur = bpc + 1;
+        }
+        if (clause_skip_target >= 0) return rollback();
+        if (cur_and) or_terms.push_back(cur_and);
+        if (or_terms.empty()) return rollback();
+        EP cond = or_terms[0];
+        for (size_t i = 1; i < or_terms.size(); ++i) {
+            auto o = node(EK::Bin); o->text = "or"; o->a = cond; o->b = or_terms[i];
+            cond = o;
+        }
+        const auto env_before = st.env;
+        int t1 = -1; EP x;
+        if (!sub_value(then_pc, else_pc - 1, t1, x)) return rollback();
+        auto then_env = st.env;
+        st.env = env_before;
+        for (const auto& kv : then_env)
+            if (!st.env.count(kv.first)) { Slot s = kv.second; s.consumed = true; st.env[kv.first] = s; }
+        int t2 = t1; EP y;
+        if (!sub_value(else_pc, end, t2, y)) return rollback();
+        auto v = node(EK::IfElse);
+        v->a = cond; v->b = x; v->c = y;
+        def(t2, v, end - 1, false, false, -1);
+        if (st.fail) return rollback();
+        return end;
     }
 
     // Evaluate [s, e) as a nested value: it must leave exactly one new pending value, in `reg`
@@ -1120,6 +1206,41 @@ private:
         // right operand falls through to the label. No backtracking.
         const ir::IInsn& j = ip.code[(size_t)L - 1];
         const bool then_jump = L - 1 > pc && (j.op == 0x40 || j.op == 0x25) && j.branch && j.target >= L;
+        // Compound `or`-leading or DNF `(a and b) or (c and d)` if-expression:
+        // Case 1 (`a or b`): `pc` jumps to `then_pc = L`, `ip.code[L - 1]` jumps to `else_pc`.
+        // Case 2 (`(a and b) or ...`): `pc` jumps to next-clause `L`, `ip.code[L - 1]` jumps to `then_pc > L`,
+        // and `ip.code[then_pc - 1]` jumps to `else_pc > then_pc`, with `ip.code[else_pc - 1]` = `JUMP -> end`.
+        if (!then_jump && L - 1 > pc && is_cond_branch_op(j.op) && j.branch
+            && j.target > L && j.target <= e) {
+            // Check Case 1 first (`then_pc = L`, `else_pc = j.target`)
+            {
+                const int else_pc = j.target;
+                const ir::IInsn& ej = ip.code[(size_t)else_pc - 1];
+                const bool has_end_jump = else_pc - 1 > L && (ej.op == 0x40 || ej.op == 0x25)
+                    && ej.branch && ej.target > else_pc && ej.target <= e;
+                if (has_end_jump) {
+                    const int res = try_compound_ifelse(pc, e, L, else_pc, ej.target);
+                    if (res >= 0) return res;
+                }
+            }
+            // Check Case 2 (`then_pc = j.target`, `ip.code[then_pc - 1]` jumps to `else_pc`)
+            {
+                const int then_pc = j.target;
+                if (then_pc - 1 >= L && then_pc < e) {
+                    const ir::IInsn& tj = ip.code[(size_t)then_pc - 1];
+                    if (is_cond_branch_op(tj.op) && tj.branch && tj.target > then_pc && tj.target <= e) {
+                        const int else_pc = tj.target;
+                        const ir::IInsn& ej = ip.code[(size_t)else_pc - 1];
+                        const bool has_end_jump = else_pc - 1 > then_pc && (ej.op == 0x40 || ej.op == 0x25)
+                            && ej.branch && ej.target > else_pc && ej.target <= e;
+                        if (has_end_jump) {
+                            const int res = try_compound_ifelse(pc, e, then_pc, else_pc, ej.target);
+                            if (res >= 0) return res;
+                        }
+                    }
+                }
+            }
+        }
         // `(x and y) or z` / `(x or y) and z` as a value (compileExprAndOr general path with a
         // condition-fast left operand, compileConditionValue's else-jump branch): a test of x jumps
         // to the right operand z when x decides nothing, y is computed into the target and tested
@@ -1211,6 +1332,21 @@ private:
                 && ip.code[(size_t)e].branch && ip.code[(size_t)e].target == j.target;
             if (j.target <= e || shared_join) {
                 const int end = shared_join ? e : j.target;
+                // Compound `and`-leading if-expression (`if a and b then x else y`):
+                // scan forward inside [pc + 1 .. L - 2] for additional short-circuit branches
+                // targeting `L` (`else_pc`), taking the last such branch + 1 as `then_pc`.
+                int last_and_branch = -1;
+                for (int q = pc + 1; q < L - 1; ++q) {
+                    const ir::IInsn& qi = ip.code[(size_t)q];
+                    if (qi.branch && is_cond_branch_op(qi.op) && qi.target == L)
+                        last_and_branch = q;
+                    else if (qi.branch && (qi.target > L || qi.target <= q))
+                        break;
+                }
+                if (last_and_branch >= 0 && last_and_branch + 1 < L - 1) {
+                    const int res = try_compound_ifelse(pc, e, last_and_branch + 1, L, end);
+                    if (res >= 0) return res;
+                }
                 EP cond = reg_test ? test_cond(in, pc) : compare(in, pc, false);
                 if (!cond || st.fail) return -1;
                 const auto env_before = st.env;
@@ -2321,7 +2457,7 @@ inline void reconstruct_block(const ir::IProto& ip, int first, int last,
             }
             d = Disp::Skip;
         }
-        else if (op == 0x11) d = Disp::Skip;                                     // PREPVARARGS (prologue)
+        else if (op == 0x11 || op == 0x52) d = Disp::Skip;                                    // PREPVARARGS / NOP
 
         switch (d) {
             case Disp::Expr: ++out.n_expr; break;

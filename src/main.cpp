@@ -763,6 +763,7 @@ static const OpInfo* opinfo(uint8_t op) {
         {0x30,{"FORGPREP",0,1,1,0,0}},   {0x1b,{"FORGPREP_INEXT",0,1,1,0,0}},
         {0x1e,{"FORGLOOP",1,1,1,0,0}},   {0x0b,{"FORGPREP?",0,1,1,0,0}},
         {0x11,{"PREPVARARGS",0,0,0,0,0}},{0x4c,{"GETVARARGS",0,0,1,0,0}},
+        {0x52,{"NOP",0,0,0,0,0}},
         {0x38,{"ADDK",0,0,3,0,0}},       {0x09,{"MULK",0,0,3,0,0}},
         {0x32,{"DIVK",0,0,3,0,0}},       {0x3c,{"MODK",0,0,3,0,0}},
         {0x08,{"POWK",0,0,3,0,0}},       {0x24,{"IDIVK",0,0,3,0,0}},

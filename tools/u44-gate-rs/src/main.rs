@@ -14,9 +14,11 @@ struct Args {
     baseline: PathBuf,
     mode: String,
     list_file: Option<PathBuf>,
+    out_tsv: Option<PathBuf>,
     jobs: usize,
     dataflow: bool,
     cfg_debug: bool,
+    u45: bool,
 }
 
 #[derive(Clone, Default)]
@@ -33,6 +35,8 @@ struct ModResult {
     const_pass: bool,
     cfg_pass: bool,
     df_pass: bool,
+    cfg_classes: String,
+    df_classes: String,
     error: String,
     reject_reasons: BTreeMap<String, usize>,
 }
@@ -43,9 +47,11 @@ fn parse_args() -> Args {
     let mut baseline = PathBuf::from("work/results-u44-baseline.tsv");
     let mut mode = String::from("all");
     let mut list_file = None;
+    let mut out_tsv = None;
     let mut jobs = thread::available_parallelism().map(|n| n.get()).unwrap_or(8);
     let mut dataflow = false;
     let mut cfg_debug = false;
+    let mut u45 = false;
 
     let mut it = env::args().skip(1);
     while let Some(a) = it.next() {
@@ -55,13 +61,15 @@ fn parse_args() -> Args {
             "--baseline" => baseline = PathBuf::from(it.next().expect("--baseline value")),
             "--mode" => mode = it.next().expect("--mode value"),
             "--list" => list_file = Some(PathBuf::from(it.next().expect("--list value"))),
+            "--out-tsv" => out_tsv = Some(PathBuf::from(it.next().expect("--out-tsv value"))),
             "--jobs" | "-j" => jobs = it.next().expect("--jobs value").parse().expect("jobs usize"),
             "--dataflow" => dataflow = true,
             "--cfg-debug" => cfg_debug = true,
+            "--u45" => u45 = true,
             other => panic!("Unknown arg: {}", other),
         }
     }
-    Args { stock, exe, baseline, mode, list_file, jobs, dataflow, cfg_debug }
+    Args { stock, exe, baseline, mode, list_file, out_tsv, jobs, dataflow, cfg_debug, u45 }
 }
 
 fn load_baseline(path: &Path) -> HashMap<String, BaseRow> {
@@ -103,6 +111,7 @@ fn eval_module(
     idx: usize,
     dataflow: bool,
     cfg_debug: bool,
+    u45: bool,
 ) -> ModResult {
     let module = stock_path.file_name().unwrap().to_string_lossy().into_owned();
     let mut res = ModResult { module: module.clone(), ..Default::default() };
@@ -115,7 +124,11 @@ fn eval_module(
     let s1_s = s1.to_string_lossy().into_owned();
     let b1_s = b1.to_string_lossy().into_owned();
 
-    let (ok, _out, err) = run_cmd(exe, &["decompile-mod-u44", &stock_s, &s1_s], cfg_debug);
+    let dec_cmd = if u45 { "decompile-mod-u45" } else { "decompile-mod-u44" };
+    let rec_cmd = if u45 { "recompile-u45" } else { "recompile-u44" };
+    let gate_flag = if u45 { "--u45" } else { "--u44" };
+
+    let (ok, _out, err) = run_cmd(exe, &[dec_cmd, &stock_s, &s1_s], cfg_debug);
     if cfg_debug {
         for line in err.lines() {
             if let Some(pos) = line.find("reason=") {
@@ -141,7 +154,7 @@ fn eval_module(
         return res;
     }
 
-    let (ok, _out, err) = run_cmd(exe, &["recompile-u44", &s1_s, &b1_s], false);
+    let (ok, _out, err) = run_cmd(exe, &[rec_cmd, &s1_s, &b1_s], false);
     res.recompile = ok && b1.exists();
     if !res.recompile {
         res.error = format!("recompile failed: {}", err.chars().take(200).collect::<String>());
@@ -149,15 +162,27 @@ fn eval_module(
         return res;
     }
 
-    let (_, out, _) = run_cmd(exe, &["const-identity", &stock_s, &b1_s, "--u44"], false);
-    res.const_pass = out.contains("verdict=PASS");
-
-    let (_, out, _) = run_cmd(exe, &["cfg-identity", &stock_s, &b1_s, "--u44"], false);
-    res.cfg_pass = out.contains("verdict=PASS");
-
     if dataflow {
-        let (_, out, _) = run_cmd(exe, &["dataflow-identity", &stock_s, &b1_s, "--u44"], false);
-        res.df_pass = out.contains("verdict=PASS");
+        let (_, out, _) = run_cmd(exe, &["identity-all", &stock_s, &b1_s, gate_flag], false);
+        for line in out.lines() {
+            if line.starts_with("CFG_IDENTITY ") {
+                res.cfg_pass = line.contains("verdict=PASS");
+            } else if line.starts_with("CONST_IDENTITY ") {
+                res.const_pass = line.contains("verdict=PASS");
+            } else if line.starts_with("DATAFLOW_IDENTITY ") {
+                res.df_pass = line.contains("verdict=PASS");
+            } else if let Some(rest) = line.strip_prefix("CFG_CLASSES ") {
+                res.cfg_classes = rest.trim().to_string();
+            } else if let Some(rest) = line.strip_prefix("DF_CLASSES ") {
+                res.df_classes = rest.trim().to_string();
+            }
+        }
+    } else {
+        let (_, out, _) = run_cmd(exe, &["const-identity", &stock_s, &b1_s, gate_flag], false);
+        res.const_pass = out.contains("verdict=PASS");
+
+        let (_, out, _) = run_cmd(exe, &["cfg-identity", &stock_s, &b1_s, gate_flag], false);
+        res.cfg_pass = out.contains("verdict=PASS");
     }
 
     let _ = fs::remove_dir_all(&work);
@@ -219,11 +244,12 @@ fn main() {
         let tmp_root = tmp_root.clone();
         let dataflow = args.dataflow;
         let cfg_debug = args.cfg_debug;
+        let u45 = args.u45;
         handles.push(thread::spawn(move || {
             loop {
                 let i = next_idx.fetch_add(1, Ordering::Relaxed);
                 if i >= modules.len() { break; }
-                let r = eval_module(&modules[i], &exe, &tmp_root, i, dataflow, cfg_debug);
+                let r = eval_module(&modules[i], &exe, &tmp_root, i, dataflow, cfg_debug, u45);
                 results.lock().unwrap().push(r);
                 let d = done_cnt.fetch_add(1, Ordering::Relaxed) + 1;
                 if d % 250 == 0 || d == modules.len() {
@@ -264,6 +290,36 @@ fn main() {
     println!("total={} decompile={} recompile={} CONST-ID={} CFG-ID={}{}",
         total, dec_ok, rec_ok, const_ok, cfg_ok,
         if args.dataflow { format!(" DATAFLOW={}", df_ok) } else { String::new() });
+    let mut failing_mods: Vec<&ModResult> = res
+        .iter()
+        .filter(|r| !r.decompile || !r.recompile || !r.const_pass || !r.cfg_pass || (args.dataflow && !r.df_pass))
+        .collect();
+    failing_mods.sort_by(|a, b| a.module.cmp(&b.module));
+    println!("failing_any_gate={}", failing_mods.len());
+    for f in failing_mods.iter().take(40) {
+        println!(
+            "  FAIL {} dec={} rec={} const={} cfg={} df={} cfg_cls={} df_cls={} err={}",
+            f.module, f.decompile, f.recompile, f.const_pass, f.cfg_pass, f.df_pass,
+            f.cfg_classes, f.df_classes, f.error
+        );
+    }
+    if let Some(ref tsv_path) = args.out_tsv {
+        let mut sorted: Vec<&ModResult> = res.iter().collect();
+        sorted.sort_by(|a, b| a.module.cmp(&b.module));
+        let mut buf = String::from("module\tdecompile\trecompile\tconst\tcfg\tdf\tcfg_classes\tdf_classes\terror\n");
+        for r in sorted {
+            buf.push_str(&format!(
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                r.module, r.decompile, r.recompile, r.const_pass, r.cfg_pass, r.df_pass,
+                r.cfg_classes, r.df_classes, r.error.replace('\t', " ").replace('\n', " ")
+            ));
+        }
+        if let Some(parent) = tsv_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        fs::write(tsv_path, buf).expect("write --out-tsv");
+        println!("wrote {}", tsv_path.display());
+    }
     println!("vs baseline: CONST +{} -{} | CFG +{} -{}",
         const_gained.len(), const_lost.len(), cfg_gained.len(), cfg_lost.len());
 

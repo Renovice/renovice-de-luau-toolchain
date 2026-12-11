@@ -176,7 +176,7 @@ static CfgIdentityProto cfg_identity_model(const ir::IProto& proto) {
         };
         node.succ = {next(i)};
         switch (op) {
-            case 0x14: case 0x0d: case 0x35: case 0x11:                       // MOVE LOADNIL CAPTURE PREPVARARGS
+            case 0x14: case 0x0d: case 0x35: case 0x11: case 0x52: // MOVE LOADNIL CAPTURE PREPVARARGS NOP
             case 0x19: case 0x10: case 0x0c: case 0x26: case 0x4a:            // FASTCALL family (slow path follows)
                 node.epsilon = true; break;
             case 0x40: case 0x25: node.epsilon = true; node.succ = {in.target}; break;   // JUMP JUMPBACK
