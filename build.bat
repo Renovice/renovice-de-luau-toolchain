@@ -7,7 +7,16 @@ if not exist bin mkdir bin
 REM -static: no external DLL deps -> derecomp.exe is truly self-contained (serves the one-folder goal)
 REM --no-insert-timestamp makes the PE artifact reproducible; otherwise two identical source builds
 REM receive different hashes solely from the linker timestamp and cannot match certification docs.
-"%GPP%" -O2 -std=c++17 -Wall -Werror -static -static-libgcc -static-libstdc++ -Wl,--no-insert-timestamp -o bin\derecomp.exe src\main.cpp
+set "LUAU_SRC=%LOCALAPPDATA%\renovice-cache\luau-src"
+set "LUAU_BLD=%LOCALAPPDATA%\renovice-cache\luau-build"
+set "LUAU_FLAGS="
+set "LUAU_LIBS="
+if exist "%LUAU_BLD%\libLuau.Compiler.a" if exist "%LUAU_SRC%\Compiler\include\Luau\Compiler.h" (
+    set "LUAU_FLAGS=-DRENOVICE_EMBED_LUAU -I"%LUAU_SRC%\Common\include" -I"%LUAU_SRC%\Ast\include" -I"%LUAU_SRC%\Compiler\include" -I"%LUAU_SRC%\Bytecode\include""
+    set "LUAU_LIBS="%LUAU_BLD%\libLuau.Compiler.a" "%LUAU_BLD%\libLuau.Bytecode.a" "%LUAU_BLD%\libLuau.Ast.a" "%LUAU_BLD%\libLuau.Common.a""
+    echo [build] Linking embedded in-process Luau.Compiler from %LUAU_BLD%
+)
+"%GPP%" -O2 -std=c++17 -Wall -Werror -static -static-libgcc -static-libstdc++ -Wl,--no-insert-timestamp %LUAU_FLAGS% -o bin\derecomp.exe src\main.cpp %LUAU_LIBS%
 if errorlevel 1 ( echo BUILD FAILED & exit /b 1 )
 bin\derecomp.exe transcode-global-selftest
 if errorlevel 1 ( echo GLOBAL LOWERING SELFTEST FAILED & exit /b 1 )

@@ -5,6 +5,9 @@
 #include <string>
 #include <fstream>
 #include <iterator>
+#include <memory>
+#include <unordered_map>
+#include "luau_inproc.h"
 #include <windows.h>
 #include <filesystem>
 #include <algorithm>
@@ -64,7 +67,13 @@ static std::string long_path(const std::string& p) {
 #endif
 }
 
+static std::unordered_map<std::string, std::string> g_mem_files;
+
 static std::string read_file(const std::string& p) {
+    if (!g_mem_files.empty()) {
+        auto it = g_mem_files.find(p);
+        if (it != g_mem_files.end()) return it->second;
+    }
     std::ifstream f(long_path(p), std::ios::binary);
     return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
 }
@@ -124,6 +133,26 @@ static std::string compile_luau(const std::string& src_path, std::string& err) {
         return {};
     }
     if (bc.empty()) { err = "empty bytecode (compile error?)"; return {}; }
+    return bc;
+}
+
+static std::string compile_luau_source(const std::string& source, const std::string& name, std::string& err) {
+#ifdef RENOVICE_EMBED_LUAU
+    if (!std::getenv("RENOVICE_LUAU_UPSTREAM")) {
+        return renovice_luau::compile_inproc(source, name, err);
+    }
+#endif
+    if (name != "<mem.luau>" && fs::exists(long_path(name))) {
+        return compile_luau(name, err);
+    }
+    char tmp_dir[MAX_PATH]; GetTempPathA(MAX_PATH, tmp_dir);
+    static uint64_t seq = 0;
+    const std::string tmp_src = std::string(tmp_dir) + "_derecomp_src_"
+        + std::to_string((unsigned long long)GetCurrentProcessId()) + "_"
+        + std::to_string((unsigned long long)(++seq)) + ".luau";
+    if (!write_file(tmp_src, source)) { err = "cannot write temp luau source"; return {}; }
+    std::string bc = compile_luau(tmp_src, err);
+    std::remove(tmp_src.c_str());
     return bc;
 }
 
@@ -307,7 +336,7 @@ static int cmd_recompile(int argc, char** argv) {
         std::fprintf(stderr, "[derecomp] source metadata error: %s\n", e.what()); return 1;
     }
     std::string err;
-    std::string bc = compile_luau(argv[2], err);
+    std::string bc = compile_luau_source(source, argv[2], err);
     if (bc.empty()) { std::fprintf(stderr, "[derecomp] luau compile failed: %s\n", err.c_str()); return 1; }
     std::string de_body;
     try {
@@ -2933,9 +2962,16 @@ static int cmd_de_builtins(int argc, char** argv) {
 #include "semantic_plan_cmd.h"
 #include "semantic_ir/command.h"
 #include "closure_map_cmd.h"
+static int spawn_exe_direct(const std::string& exe_path, const std::string& args, std::string* captured_out);
+static bool recompile_source_to_de_bytes(const std::string& source, const std::string& source_label, bool is_u45,
+                                         std::string& out_de_body, std::string& err, bool reset_aliases);
+static std::string identity_all_inproc(const std::string& stock_key, const std::string& cand_key, bool is_u45);
+static int cmd_cfg_identity(int argc, char** argv);
+static int cmd_dataflow_identity(int argc, char** argv);
 #include "u44_raw_cmd.h"
 #include "cfg_identity_cmd.h"
 #include "dataflow_identity_cmd.h"
+#include "worker_cmd.h"
 #include "loop_exit_scan_cmd.h"
 #include "../inverse/inverse_scan.h"
 #include "../inverse/inverse_emit.h"
@@ -3074,6 +3110,7 @@ int main(int argc, char** argv) {
     }
     install_certified_decompiler_defaults();
     std::string mode = (argc >= 2) ? argv[1] : "";
+    if (mode == "worker") return cmd_worker();
     if (mode == "recompile-u44" && argc >= 4) {
         if (argc >= 5) {
             std::ifstream map(long_path(argv[4]));

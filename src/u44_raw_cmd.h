@@ -117,6 +117,7 @@ static bool u44_prepare(const std::string& path, std::string& failure, std::set<
     select_u44_entry_profile(path);
     g_raw_hash_names = true;
     static std::unordered_set<uint32_t> module_words;
+    module_words.clear();
     if (!std::getenv("RENOVICE_FULL_NAMEBASE")) {
         const std::string bytes = read_de_input(path);
         for (size_t at = 0; at + 4 <= bytes.size(); ++at) {
@@ -171,13 +172,8 @@ static bool u44_source_header(const std::string& path, std::string& header, std:
 // better on control flow. Child processes run with RENOVICE_SC_EXPR_FOLD_CHILD so this never nests.
 static std::string sc_fold_run(const std::string& args) {
     char self[MAX_PATH]; const DWORD self_len = GetModuleFileNameA(nullptr, self, MAX_PATH);
-    std::string cmd = "\"\"" + std::string(self, self_len) + "\" " + args + " 2>&1\"";
     std::string out;
-    FILE* pipe = _popen(cmd.c_str(), "r");
-    if (!pipe) return out;
-    char buf[4096];
-    while (std::fgets(buf, sizeof buf, pipe)) out += buf;
-    _pclose(pipe);
+    spawn_exe_direct(std::string(self, self_len), args, &out);
     return out;
 }
 static long sc_fold_field(const std::string& text, const std::string& key) {
@@ -196,17 +192,26 @@ struct ScFoldScore {
             && key == protos && df == df_protos;
     }
 };
-static ScFoldScore sc_fold_score(const std::string& input, const std::string& source_path,
-                                 const std::string& bytecode_path) {
+static ScFoldScore sc_fold_score_mem(const std::string& input, const std::string& source_text) {
     ScFoldScore score;
-    const std::string q = "\"";
-    const char* recompile_cmd = g_input_profile_u45 ? "recompile-u45 " : "recompile-u44 ";
-    const char* gate_flag = g_input_profile_u45 ? " --u45" : " --u44";
-    sc_fold_run(std::string(recompile_cmd) + q + source_path + q + " " + q + bytecode_path + q);
-    if (!fs::exists(long_path(bytecode_path))) return score;
+    std::string de_body, err;
+    if (!recompile_source_to_de_bytes(source_text, input, g_input_profile_u45, de_body, err, true)) {
+        return score;
+    }
     score.built = true;
-    const std::string pair = q + input + q + " " + q + bytecode_path + q + gate_flag;
-    const std::string all = sc_fold_run("identity-all " + pair);
+    // Keep stock bytes cached across multiple candidate scores for the same input module.
+    static std::string cached_stock_path, cached_stock_bytes;
+    if (cached_stock_path != input) {
+        cached_stock_path = input;
+        cached_stock_bytes = read_file(input);
+    }
+    const std::string stock_key = "@mem:sc_stock.lua_B";
+    const std::string cand_key = "@mem:sc_cand.lua_B";
+    g_mem_files[stock_key] = cached_stock_bytes;
+    g_mem_files[cand_key] = std::move(de_body);
+    const std::string all = identity_all_inproc(stock_key, cand_key, g_input_profile_u45);
+    g_mem_files.erase(cand_key);
+    g_mem_files.erase(stock_key);
     const size_t con_at = all.find("CONST_IDENTITY");
     const size_t df_at = all.find("DATAFLOW_IDENTITY");
     const std::string cfg = all.substr(0, std::min(con_at, all.size()));
@@ -229,6 +234,10 @@ static ScFoldScore sc_fold_score(const std::string& input, const std::string& so
         line = end + 1;
     }
     return score;
+}
+static ScFoldScore sc_fold_score(const std::string& input, const std::string& source_path,
+                                 const std::string& /*bytecode_path*/) {
+    return sc_fold_score_mem(input, read_file(source_path));
 }
 
 static int cmd_decompile_mod_u44(int argc, char** argv) {
@@ -293,8 +302,8 @@ static int cmd_decompile_mod_u44(int argc, char** argv) {
         // that already reproduces every identity of the input cannot be improved on.
         const bool any_fold = g_sc_expr_fold_applied > 0;
         ScFoldScore f;
-        if (any_fold && write_file(fold_src, source)) {
-            f = sc_fold_score(argv[2], fold_src, std::string(stem) + ".fold.lua_B");
+        if (any_fold) {
+            f = sc_fold_score_mem(argv[2], source);
         }
         // Candidates in order: wide fold (already rendered), narrow fold, no fold. A fold
         // candidate is kept only when it is not worse than the unfolded render on any identity
@@ -398,8 +407,8 @@ static int cmd_decompile_mod_u44(int argc, char** argv) {
         // a large module still gets the two targeted re-inline candidates (one ~30 s render each,
         // HudRedux 2026-11-13); RENOVICE_NO_BIG_REINLINE keeps the old skip
         const bool big_reinline = !small_enough && source.size() < 4000000 && !std::getenv("RENOVICE_NO_BIG_REINLINE");
-        const ScFoldScore cur = (small_enough || big_reinline) && write_file(cur_src, source)
-            ? sc_fold_score(argv[2], cur_src, std::string(stem) + ".cur.lua_B") : ScFoldScore();
+        const ScFoldScore cur = (small_enough || big_reinline)
+            ? sc_fold_score_mem(argv[2], source) : ScFoldScore();
         if (cur.built && !cur.perfect() && !cur.bad.empty()) {
             std::string protos;
             for (int proto : cur.bad) protos += (protos.empty() ? "" : ",") + std::to_string(proto);
